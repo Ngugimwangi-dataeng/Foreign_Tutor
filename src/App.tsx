@@ -495,12 +495,8 @@ export default function App() {
   );
 
   const tutorHeaders = useCallback((): Record<string, string> => {
-    return {
-      'Content-Type': 'application/json',
-      'x-user-role': 'tutor',
-      'x-user-email': currentUser?.email || 'amina.wambui@lughasmart.ac.ke',
-    };
-  }, [currentUser]);
+    return { 'Content-Type': 'application/json' };
+  }, []);
 
   const appendAuditLog = useCallback(
     ({
@@ -557,15 +553,32 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    fetch('/api/auth/session')
+      .then(async (response) => {
+        if (response.status === 401) return null;
+        if (!response.ok) throw new Error('Unable to restore the saved sign-in session.');
+        return response.json();
+      })
+      .then((data) => {
+        if (!active || !data?.user) return;
+        const user = data.user as UserProfile;
+        setCurrentUser(user);
+        setActiveView(user.role === 'tutor' && user.isAdmin ? 'tutor' : 'enrollment');
+      })
+      .catch(() => {
+        if (active) setAuthNotice('Could not verify your saved sign-in. Please sign in again.');
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!currentUser) return;
     let active = true;
 
-    const query =
-      currentUser.role === 'tutor' && currentUser.isAdmin
-        ? '/api/questions'
-        : `/api/questions?student_email=${encodeURIComponent(currentUser.email)}`;
-
-    fetch(query)
+    fetch('/api/questions')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!active || !data || !Array.isArray(data.questions)) return;
@@ -585,12 +598,8 @@ export default function App() {
   useEffect(() => {
     if (!currentUser || currentUser.role !== 'tutor' || !currentUser.isAdmin) return;
     let active = true;
-    const headers = {
-      'x-user-role': 'tutor',
-      'x-user-email': currentUser.email,
-    };
 
-    fetch('/api/tutor/live-students', { headers })
+    fetch('/api/tutor/live-students')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!active || !data) return;
@@ -609,7 +618,7 @@ export default function App() {
       })
       .catch(() => {});
 
-    fetch('/api/tutor/workspace', { headers })
+    fetch('/api/tutor/workspace')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!active || !data) return;
@@ -843,7 +852,14 @@ export default function App() {
     });
   };
 
-  const handleSignOut = () => {
+  const handleSignOut = async () => {
+    try {
+      const response = await fetch('/api/auth/logout', { method: 'POST' });
+      if (!response.ok) throw new Error('Sign-out request was rejected.');
+    } catch {
+      setAuthNotice('Unable to securely sign out. Check your connection and try again.');
+      return;
+    }
     if (currentUser?.role === 'tutor') {
       appendAuditLog({
         actorEmail: currentUser.email,

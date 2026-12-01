@@ -1,12 +1,19 @@
 import express, { Request, Response } from 'express';
+import { createHmac, randomUUID, timingSafeEqual } from 'crypto';
 import { existsSync } from 'fs';
 import http from 'http';
 import path from 'path';
-import { spawn, ChildProcess } from 'child_process';
+import { spawn, spawnSync, ChildProcess } from 'child_process';
 import { Pool, neonConfig } from '@neondatabase/serverless';
 import ws from 'ws';
 
-neonConfig.webSocketConstructor = ws;
+class IPv4WebSocket extends ws {
+  constructor(address: string | URL) {
+    super(address, { family: 4 });
+  }
+}
+
+neonConfig.webSocketConstructor = IPv4WebSocket;
 
 const ROOT = process.cwd();
 const PORT = Number(process.env.PORT) || 3000;
@@ -24,8 +31,85 @@ const PYTHON_HOST = '127.0.0.1';
 const PYTHON_PORT = Number(process.env.PYTHON_PORT) || 8765;
 const DJANGO_HOST = '127.0.0.1';
 const DJANGO_PORT = Number(process.env.DJANGO_PORT) || 8000;
+const BACKEND_STARTUP_TIMEOUT_MS = 30_000;
+const BACKEND_HEALTH_REQUEST_TIMEOUT_MS = 5_000;
 const ADMIN_URL_PREFIX =
   '/' + (process.env.ADMIN_URL_PATH || 'secure-faculty-admin-9f3a').replace(/^\/+|\/+$/g, '');
+const SESSION_COOKIE_NAME = 'lugha_session';
+const SESSION_MAX_AGE_SECONDS = 8 * 60 * 60;
+
+type AuthenticatedUser = {
+  uid: string;
+  full_name: string;
+  email: string;
+  role: string;
+  is_admin: boolean;
+};
+
+function sessionSigningKey(): Buffer {
+  const secret = process.env.AUTH_SESSION_SECRET || '';
+  const key = Buffer.from(secret, 'utf8');
+  if (key.length < 32) {
+    throw new Error('AUTH_SESSION_SECRET must contain at least 32 bytes.');
+  }
+  return key;
+}
+
+function sessionTokenFromRequest(req: Request): string | null {
+  const cookieHeader = req.headers.cookie || '';
+  for (const part of cookieHeader.split(';')) {
+    const [name, ...valueParts] = part.trim().split('=');
+    if (name === SESSION_COOKIE_NAME) {
+      return valueParts.join('=') || null;
+    }
+  }
+  return null;
+}
+
+async function authenticatedUser(req: Request): Promise<AuthenticatedUser | null> {
+  const token = sessionTokenFromRequest(req);
+  if (!token) return null;
+  const [uid, expiresAtText, signatureText, ...extra] = token.split('.');
+  if (!uid || !expiresAtText || !signatureText || extra.length > 0) return null;
+
+  const expiresAt = Number(expiresAtText);
+  const now = Math.floor(Date.now() / 1000);
+  if (
+    !Number.isSafeInteger(expiresAt) ||
+    expiresAt <= now ||
+    expiresAt > now + SESSION_MAX_AGE_SECONDS
+  ) {
+    return null;
+  }
+
+  const payload = `${uid}.${expiresAtText}`;
+  const expected = createHmac('sha256', sessionSigningKey()).update(payload).digest();
+  const provided = Buffer.from(signatureText, 'base64url');
+  if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+    return null;
+  }
+
+  const { rows } = await pool.query<AuthenticatedUser>(
+    `SELECT uid, full_name, email, role, is_admin
+     FROM users WHERE uid = $1 AND is_active = TRUE`,
+    [uid],
+  );
+  return rows[0] || null;
+}
+
+function sameOriginRequest(req: Request): boolean {
+  const origin = req.get('origin');
+  if (!origin) return true;
+  try {
+    const parsedOrigin = new URL(origin);
+    return (
+      (parsedOrigin.protocol === 'http:' || parsedOrigin.protocol === 'https:') &&
+      parsedOrigin.host.toLowerCase() === (req.get('host') || '').toLowerCase()
+    );
+  } catch {
+    return false;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // PostgreSQL (Neon Cloud via WebSockets / Port 443)
@@ -98,6 +182,29 @@ function resolvePythonExecutable(): string {
   return process.platform === 'win32' ? 'python' : 'python3';
 }
 
+function collectDjangoStaticFiles(): void {
+  const djangoDir = path.resolve(ROOT, 'lugha_tutor');
+  if (!existsSync(path.resolve(djangoDir, 'manage.py'))) return;
+
+  const result = spawnSync(
+    resolvePythonExecutable(),
+    ['manage.py', 'collectstatic', '--noinput'],
+    {
+      cwd: djangoDir,
+      env: {
+        ...process.env,
+        DATABASE_URL: process.env.DATABASE_URL || process.env.LUGHA_DATABASE_URL,
+        PYTHONUNBUFFERED: '1',
+      },
+      stdio: 'inherit',
+    },
+  );
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(`Django collectstatic failed with exit code ${result.status ?? 'unknown'}.`);
+  }
+}
+
 function startPythonBackend() {
   const scriptPath = path.resolve(ROOT, 'backend', 'app.py');
   if (!existsSync(scriptPath)) {
@@ -124,6 +231,7 @@ function startPythonBackend() {
     }
     console.error(`Python backend exited with code ${code}; restart ${pythonRestarts}/5 in 2s...`);
     setTimeout(() => {
+      if (shuttingDown) return;
       pythonProcess = startPythonBackend();
     }, 2000);
   });
@@ -175,6 +283,7 @@ function startDjangoBackend() {
     }
     console.error(`Django tutor backend exited with code ${code}; restart ${djangoRestarts}/5 in 2s...`);
     setTimeout(() => {
+      if (shuttingDown) return;
       djangoProcess = startDjangoBackend();
     }, 2000);
   });
@@ -182,21 +291,37 @@ function startDjangoBackend() {
   return child;
 }
 
-function waitForPort(host: string, port: number, checkPath: string, timeoutMs = 6000): Promise<void> {
-  const startedAt = Date.now();
-  return new Promise((resolve) => {
+function waitForPort(
+  host: string,
+  port: number,
+  checkPath: string,
+  timeoutMs = BACKEND_STARTUP_TIMEOUT_MS,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    let settled = false;
     const check = () => {
-      const req = http.get({ hostname: host, port, path: checkPath, timeout: 500 }, (res) => {
+      if (settled) return;
+      const retryOrReject = () => {
+        if (settled) return;
+        if (Date.now() >= deadline) {
+          settled = true;
+          reject(new Error(`Backend health check timed out: http://${host}:${port}${checkPath}`));
+          return;
+        }
+        setTimeout(check, 200);
+      };
+      const req = http.get({ hostname: host, port, path: checkPath }, (res) => {
         res.resume();
-        resolve();
-      });
-      req.on('error', () => {
-        if (Date.now() - startedAt < timeoutMs) {
-          setTimeout(check, 200);
-        } else {
+        if (res.statusCode !== undefined && res.statusCode >= 200 && res.statusCode < 400) {
+          settled = true;
           resolve();
+        } else {
+          retryOrReject();
         }
       });
+      req.setTimeout(BACKEND_HEALTH_REQUEST_TIMEOUT_MS, () => req.destroy());
+      req.on('error', retryOrReject);
     };
     check();
   });
@@ -206,12 +331,15 @@ function proxyRequest(targetHost: string, targetPort: number, preserveOriginalHo
   return (req: Request, res: Response) => {
     const headers: http.OutgoingHttpHeaders = {
       ...req.headers,
+      'x-forwarded-host': req.headers.host,
       host:
         preserveOriginalHost && req.headers.host
           ? req.headers.host
           : `${targetHost}:${targetPort}`,
       'x-forwarded-proto': (req.headers['x-forwarded-proto'] as string) || 'https',
     };
+    delete headers['x-user-role'];
+    delete headers['x-user-email'];
 
     const proxyReq = http.request(
       {
@@ -249,16 +377,9 @@ function proxyRequest(targetHost: string, targetPort: number, preserveOriginalHo
 // Server
 // ---------------------------------------------------------------------------
 async function startServer() {
+  sessionSigningKey();
   await verifyDatabase();
   await initializeDatabase();
-
-  pythonProcess = startPythonBackend();
-  djangoProcess = startDjangoBackend();
-
-  await Promise.all([
-    waitForPort(PYTHON_HOST, PYTHON_PORT, '/api/health'),
-    waitForPort(DJANGO_HOST, DJANGO_PORT, '/accounts/login/'),
-  ]);
 
   const cleanup = async () => {
     shuttingDown = true;
@@ -270,6 +391,26 @@ async function startServer() {
       console.error('Error closing PostgreSQL pool:', (err as Error).message);
     }
   };
+  try {
+    collectDjangoStaticFiles();
+    pythonProcess = startPythonBackend();
+    djangoProcess = startDjangoBackend();
+    if (djangoProcess && !pythonProcess) {
+      throw new Error('The Python API backend is required when the Django tutor portal is enabled.');
+    }
+    await Promise.all([
+      ...(pythonProcess
+        ? [waitForPort(PYTHON_HOST, PYTHON_PORT, '/api/health')]
+        : []),
+      ...(djangoProcess
+        ? [waitForPort(DJANGO_HOST, DJANGO_PORT, '/accounts/login/')]
+        : []),
+    ]);
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
+
   process.on('SIGINT', async () => {
     await cleanup();
     process.exit(0);
@@ -283,16 +424,17 @@ async function startServer() {
 
   app.use('/public', express.static(path.resolve(ROOT, 'public')));
 
-  app.get('/api/db-health', async (_req, res) => {
+  app.get('/api/db-health', async (_req: Request, res: Response) => {
     try {
       const { rows } = await pool.query('SELECT NOW() AS now');
       res.json({ status: 'ok', time: rows[0].now });
     } catch (err) {
-      res.status(503).json({ status: 'error', detail: (err as Error).message });
+      console.error('Database health check failed:', (err as Error).message);
+      res.status(503).json({ status: 'error', error: 'Database unavailable.' });
     }
   });
 
-  app.get('/api/courses', async (_req, res) => {
+  app.get('/api/courses', async (_req: Request, res: Response) => {
     try {
       const result = await pool.query('SELECT * FROM courses ORDER BY id ASC');
       res.json({ courses: result.rows });
@@ -301,6 +443,131 @@ async function startServer() {
       res.status(500).json({ error: 'Database error fetching courses' });
     }
   });
+
+
+// Get Q&A messages
+  app.get('/api/questions', async (req: Request, res: Response) => {
+    try {
+      const user = await authenticatedUser(req);
+      if (!user) return res.status(401).json({ error: 'Authentication required.' });
+      const courseId = String(req.query.courseId || '').trim();
+
+      if (user.role === 'tutor' && user.is_admin) {
+        const { rows } = await pool.query(
+          'SELECT * FROM course_questions ORDER BY created_at DESC LIMIT 200'
+        );
+        return res.json({ questions: rows });
+      }
+      if (user.role !== 'student') {
+        return res.status(403).json({ error: 'Student or tutor access required.' });
+      }
+
+      if (courseId) {
+        const { rows } = await pool.query(
+          `SELECT * FROM course_questions
+           WHERE student_uid = $1 AND course_id = $2
+           ORDER BY created_at DESC LIMIT 100`,
+          [user.uid, courseId]
+        );
+        return res.json({ questions: rows });
+      }
+
+      const { rows } = await pool.query(
+        'SELECT * FROM course_questions WHERE student_uid = $1 ORDER BY created_at DESC LIMIT 100',
+        [user.uid]
+      );
+      return res.json({ questions: rows });
+    } catch (err) {
+      console.error('Error fetching course questions:', (err as Error).message);
+      return res.status(500).json({ error: 'Unable to fetch course questions.' });
+    }
+  });
+
+  // Student posts a new question
+  app.post('/api/questions', express.json({ limit: '32kb' }), async (req: Request, res: Response) => {
+    try {
+      if (!sameOriginRequest(req)) {
+        return res.status(403).json({ error: 'Cross-origin request rejected.' });
+      }
+      const user = await authenticatedUser(req);
+      if (!user) return res.status(401).json({ error: 'Authentication required.' });
+      if (user.role !== 'student') {
+        return res.status(403).json({ error: 'Student account required.' });
+      }
+
+      const body = req.body as Record<string, unknown>;
+      const courseId = String(body.courseId ?? body.course_id ?? '').trim();
+      const languageName = String(body.languageName ?? body.language_name ?? '').trim();
+      const questionText = String(body.questionText ?? body.question_text ?? '').trim();
+      if (!courseId || !questionText || questionText.length > 5000) {
+        return res.status(400).json({ error: 'courseId and a valid questionText are required.' });
+      }
+
+      const { rows } = await pool.query(
+        `INSERT INTO course_questions
+          (id, course_id, language_name, student_uid, student_name, student_email, question_text, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'open')
+         RETURNING *`,
+        [
+          `qna-${randomUUID()}`,
+          courseId,
+          languageName.slice(0, 100),
+          user.uid,
+          user.full_name,
+          user.email,
+          questionText,
+        ]
+      );
+
+      return res.status(201).json({ question: rows[0] });
+    } catch (err) {
+      console.error('Error saving course question:', (err as Error).message);
+      return res.status(500).json({ error: 'Unable to save course question.' });
+    }
+  });
+
+  // Tutor replies to a student question
+  app.post('/api/tutor/questions/reply', express.json({ limit: '16kb' }), async (req: Request, res: Response) => {
+    try {
+      if (!sameOriginRequest(req)) {
+        return res.status(403).json({ error: 'Cross-origin request rejected.' });
+      }
+      const user = await authenticatedUser(req);
+      if (!user) return res.status(401).json({ error: 'Authentication required.' });
+      if (user.role !== 'tutor' || !user.is_admin) {
+        return res.status(403).json({ error: 'Tutor access required.' });
+      }
+
+      const body = req.body as Record<string, unknown>;
+      const questionId = String(body.questionId ?? body.question_id ?? '').trim();
+      const tutorReply = String(body.tutorReply ?? body.tutor_reply ?? '').trim();
+
+      if (!questionId || !tutorReply || tutorReply.length > 5000) {
+        return res.status(400).json({ error: 'questionId and tutorReply are required.' });
+      }
+
+      const { rows } = await pool.query(
+        `UPDATE course_questions
+         SET tutor_reply = $1,
+             replied_by = $2,
+             status = 'answered',
+             replied_at = NOW()
+         WHERE id = $3
+         RETURNING *`,
+        [tutorReply, user.full_name, questionId]
+      );
+
+      if (rows.length === 0) {
+        return res.status(404).json({ error: 'Question not found.' });
+      }
+
+      return res.json({ question: rows[0] });
+    } catch (err) {
+      console.error('Error replying to course question:', (err as Error).message);
+      return res.status(500).json({ error: 'Unable to reply to course question.' });
+    }
+  });
+
 
   // 1. Main Python API
   app.use('/api', proxyRequest(PYTHON_HOST, PYTHON_PORT, false));
@@ -316,7 +583,7 @@ async function startServer() {
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(ROOT, 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.get('*', (_req, res: Response) => {
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   } else {
@@ -335,4 +602,7 @@ async function startServer() {
   });
 }
 
-startServer();
+startServer().catch((err: unknown) => {
+  console.error('Server startup failed:', err instanceof Error ? err.message : err);
+  process.exitCode = 1;
+});

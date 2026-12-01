@@ -1,10 +1,19 @@
-import React, { useState } from 'react';
-import { Course, PaymentMethod, PlanType } from '../types';
+import React, { useEffect, useState } from 'react';
+import { Course, PaymentMethod, PlanType, UserProfile } from '../types';
 import { playAudioChime } from '../utils/audio';
-import { X, Smartphone, CreditCard, CheckCircle2, Lock, Loader2 } from 'lucide-react';
+import {
+  X,
+  Smartphone,
+  CreditCard,
+  CheckCircle2,
+  Lock,
+  Loader2,
+  ExternalLink,
+} from 'lucide-react';
 
 interface CheckoutModalProps {
   course: Course;
+  currentUser: UserProfile;
   onClose: () => void;
   onCompleteEnrollment: (params: {
     course: Course;
@@ -15,19 +24,21 @@ interface CheckoutModalProps {
   }) => void;
 }
 
+const PENDING_REF_KEY = 'lugha_paystack_pending_ref';
+
 export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   course,
+  currentUser,
   onClose,
   onCompleteEnrollment,
-}) => {
+}: CheckoutModalProps) => {
   const [planType, setPlanType] = useState<PlanType>('monthly_pass');
   const [method, setMethod] = useState<PaymentMethod>('mpesa');
   const [phone, setPhone] = useState('254712345678');
-  const [cardNumber, setCardNumber] = useState('4242 •••• •••• 9482');
-  const [cardHolder, setCardHolder] = useState('');
-  const [cardExpiry, setCardExpiry] = useState('09/28');
-  const [cardCvv, setCardCvv] = useState('842');
   const [processing, setProcessing] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [paystackRef, setPaystackRef] = useState<string>('');
+  const [authUrl, setAuthUrl] = useState<string>('');
   const [receiptRef, setReceiptRef] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -39,7 +50,14 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     Math.round(((fullMonthBase - course.monthlyPassPriceKes) / fullMonthBase) * 100)
   );
 
-  const handlePay = (e: React.FormEvent) => {
+  useEffect(() => {
+    const savedRef = sessionStorage.getItem(PENDING_REF_KEY);
+    if (savedRef) {
+      setPaystackRef(savedRef);
+    }
+  }, []);
+
+  const handlePay = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
 
@@ -47,31 +65,78 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       setErrorMsg('Please enter a valid Safaricom M-Pesa phone number (e.g. 254712345678).');
       return;
     }
-    if (method === 'visa' && (!cardHolder.trim() || cardCvv.trim().length < 3)) {
-      setErrorMsg('Please enter cardholder name and CVV for Visa verification.');
-      return;
-    }
-
     setProcessing(true);
     playAudioChime('stk_prompt');
 
-    setTimeout(() => {
-      const ref =
-        method === 'mpesa'
-          ? `MPESA-${Math.floor(10000000 + Math.random() * 90000000)}`
-          : `VISA-${Math.floor(100000 + Math.random() * 900000)}`;
+    try {
+      const res = await fetch('/api/paystack/initialize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: currentUser.email,
+          amountKes,
+          courseId: course.id,
+          studentUid: currentUser.uid,
+          planType,
+          phone: method === 'mpesa' ? phone.trim() : '',
+        }),
+      });
 
+      const data = await res.json();
+      if (!res.ok || !data?.authorization_url || !data?.reference) {
+        throw new Error(data?.error || 'Failed to initialize Paystack checkout.');
+      }
+
+      sessionStorage.setItem(PENDING_REF_KEY, data.reference);
+      setPaystackRef(data.reference);
+      setAuthUrl(data.authorization_url);
+      window.open(data.authorization_url, '_blank', 'noopener,noreferrer');
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
       setProcessing(false);
-      setReceiptRef(ref);
+    }
+  };
+
+  const handleVerifyPaystack = async () => {
+    const refToCheck = (paystackRef || sessionStorage.getItem(PENDING_REF_KEY) || '').trim();
+    if (!refToCheck) {
+      setErrorMsg('Click "Pay via Paystack" first to generate a payment reference.');
+      return;
+    }
+
+    setErrorMsg(null);
+    setVerifying(true);
+
+    try {
+      const res = await fetch(`/api/paystack/verify/${encodeURIComponent(refToCheck)}`);
+      const data = await res.json();
+
+      if (!res.ok || data?.status !== 'success') {
+        throw new Error(
+          data?.gateway_response ||
+            data?.error ||
+            'Payment is still pending. Complete M-Pesa or Visa on Paystack, then verify.'
+        );
+      }
+
+      sessionStorage.removeItem(PENDING_REF_KEY);
+      const verifiedRef: string = data.reference || refToCheck;
+
+      setReceiptRef(verifiedRef);
       playAudioChime('success');
       onCompleteEnrollment({
         course,
         planType,
         amountKes,
         paymentMethod: method,
-        transactionRef: ref,
+        transactionRef: verifiedRef,
       });
-    }, 900);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setVerifying(false);
+    }
   };
 
   return (
@@ -81,7 +146,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           <div>
             <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0F6B4B]">
               <Lock className="w-3.5 h-3.5" />
-              <span>Enroll Before Starting Class</span>
+              <span>Paystack Secure Checkout · Enroll Before Class</span>
             </div>
             <h2 className="font-display text-xl font-semibold text-[#18181B] mt-0.5">
               {course.languageName} · {course.audience === 'adult' ? 'Adult 3-Hr' : 'Children 1-Hr'}
@@ -111,8 +176,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   : 'Your single-session pass is active. You can launch the Jitsi classroom and download this session’s PDF and audio materials.'}
               </p>
               <div className="p-4 rounded-xl bg-[#FAFAF8] border border-[#E5E3DC] text-left text-xs font-mono space-y-1">
-                <div>Receipt: {receiptRef}</div>
-                <div>Method: {method === 'mpesa' ? 'M-Pesa (Kenya)' : 'Visa (International)'}</div>
+                <div>Paystack Ref: {receiptRef}</div>
+                <div>Method: {method === 'mpesa' ? 'M-Pesa (Paystack)' : 'Visa / Card (Paystack)'}</div>
                 <div>Amount: KES {amountKes.toLocaleString()}</div>
               </div>
               <button
@@ -174,7 +239,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               {/* Payment Gateway */}
               <div className="space-y-2">
                 <label className="text-xs font-semibold text-[#18181B]">
-                  2. Payment Method
+                  2. Preferred Paystack Channel
                 </label>
                 <div className="grid grid-cols-2 gap-3">
                   <button
@@ -189,7 +254,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     <Smartphone className="w-4 h-4 text-[#0F6B4B] shrink-0" />
                     <div>
                       <div className="text-xs font-semibold text-[#18181B]">M-Pesa</div>
-                      <div className="text-[11px] text-[#71717A]">Within Kenya</div>
+                      <div className="text-[11px] text-[#71717A]">Mobile Money (Kenya)</div>
                     </div>
                   </button>
 
@@ -204,8 +269,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   >
                     <CreditCard className="w-4 h-4 text-[#18181B] shrink-0" />
                     <div>
-                      <div className="text-xs font-semibold text-[#18181B]">Visa Card</div>
-                      <div className="text-[11px] text-[#71717A]">Outside Kenya</div>
+                      <div className="text-xs font-semibold text-[#18181B]">Visa / Card</div>
+                      <div className="text-[11px] text-[#71717A]">International & Local</div>
                     </div>
                   </button>
                 </div>
@@ -225,47 +290,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   />
                 </div>
               ) : (
-                <div className="space-y-3">
-                  <div>
-                    <label className="block text-xs font-medium text-[#3F3F46] mb-1">
-                      Cardholder Name
-                    </label>
-                    <input
-                      type="text"
-                      value={cardHolder}
-                      onChange={(e) => setCardHolder(e.target.value)}
-                      placeholder="Full name on Visa card"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-[#D4D4D8] bg-white text-xs focus:outline-none focus:ring-2 focus:ring-[#0F6B4B]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[#3F3F46] mb-1">
-                      Visa Card Number
-                    </label>
-                    <input
-                      type="text"
-                      value={cardNumber}
-                      onChange={(e) => setCardNumber(e.target.value)}
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-[#D4D4D8] bg-white text-xs font-mono focus:outline-none focus:ring-2 focus:ring-[#0F6B4B]"
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-3">
-                    <input
-                      type="text"
-                      value={cardExpiry}
-                      onChange={(e) => setCardExpiry(e.target.value)}
-                      placeholder="MM/YY"
-                      className="w-full px-3.5 py-2 rounded-xl border border-[#D4D4D8] bg-white text-xs font-mono text-center"
-                    />
-                    <input
-                      type="password"
-                      maxLength={4}
-                      value={cardCvv}
-                      onChange={(e) => setCardCvv(e.target.value)}
-                      placeholder="CVV"
-                      className="w-full px-3.5 py-2 rounded-xl border border-[#D4D4D8] bg-white text-xs font-mono text-center"
-                    />
-                  </div>
+                <div className="p-3.5 rounded-xl bg-[#FAFAF8] border border-[#E5E3DC] text-xs text-[#52525B]">
+                  Card details are entered securely on Paystack’s encrypted checkout page for{' '}
+                  <span className="font-semibold text-[#18181B]">{currentUser.email}</span>.
                 </div>
               )}
 
@@ -283,14 +310,51 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 {processing ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Verifying Payment...</span>
+                    <span>Opening Paystack...</span>
                   </>
                 ) : (
                   <span>
-                    Pay KES {amountKes.toLocaleString()} (~${Math.round(amountKes / 130)} USD) & Enroll
+                    Pay KES {amountKes.toLocaleString()} (~${Math.round(amountKes / 130)} USD) via Paystack
                   </span>
                 )}
               </button>
+
+              {(paystackRef || authUrl) && (
+                <div className="p-4 rounded-xl bg-[#FAFAF8] border border-[#E5E3DC] space-y-3 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[#52525B]">Paystack Ref:</span>
+                    <span className="font-mono font-semibold text-[#18181B]">{paystackRef}</span>
+                  </div>
+
+                  {authUrl && (
+                    <a
+                      href={authUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="w-full py-2 px-3 rounded-lg border border-[#0F6B4B] text-[#0F6B4B] font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      <span>Reopen Paystack Checkout</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleVerifyPaystack}
+                    disabled={verifying}
+                    className="w-full py-2.5 bg-[#18181B] hover:bg-[#27272A] text-white font-semibold rounded-xl flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    {verifying ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Verifying with Paystack...</span>
+                      </>
+                    ) : (
+                      <span>I Have Paid — Verify &amp; Complete Enrollment</span>
+                    )}
+                  </button>
+                </div>
+              )}
             </form>
           )}
         </div>

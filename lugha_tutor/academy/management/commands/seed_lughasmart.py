@@ -3,7 +3,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from academy.models import Course, Enrollment, Lesson, LiveSession
@@ -13,6 +13,7 @@ class Command(BaseCommand):
     help = "Seeds LughaSmart with demo Tutor/Student accounts, 6 Kenyan language courses, lessons, and live sessions."
 
     def handle(self, *args, **options):
+        Enrollment.objects.filter(paystack_reference="DEMO-MPESA-QK8820").delete()
         User = get_user_model()
 
         tutor_username = os.getenv("SEED_TUTOR_USERNAME", "").strip()
@@ -24,6 +25,8 @@ class Command(BaseCommand):
 
         tutor = None
         if tutor_username and tutor_password and tutor_email:
+            if len(tutor_password) < 16:
+                raise CommandError("SEED_TUTOR_PASSWORD must contain at least 16 characters.")
             tutor, _ = User.objects.get_or_create(
                 username=tutor_username,
                 defaults={"email": tutor_email, "is_staff": True, "is_superuser": False},
@@ -132,19 +135,7 @@ class Command(BaseCommand):
                 },
             )
 
-        if first_course is not None and student is not None and tutor is not None:
-            Enrollment.objects.get_or_create(
-                student=student,
-                course=first_course,
-                defaults={
-                    "payment_status": Enrollment.STATUS_COMPLETED,
-                    "paystack_reference": "DEMO-MPESA-QK8820",
-                    "amount_paid_kes": first_course.price_kes,
-                    "payment_channel": "mobile_money",
-                    "is_ready_for_class": True,
-                    "paid_at": timezone.now(),
-                },
-            )
+        if first_course is not None and tutor is not None:
             LiveSession.objects.get_or_create(
                 course=first_course,
                 title="Live Kiswahili Pronunciation & Q&A",

@@ -51,6 +51,8 @@ export const WordGame: React.FC<WordGameProps> = ({ onSaveScore }) => {
   const [matchedIds, setMatchedIds] = useState<string[]>([]);
   const [attempts, setAttempts] = useState(0);
   const [score, setScore] = useState(0);
+  const [round, setRound] = useState(0);
+  const [useFallbackBanner, setUseFallbackBanner] = useState(false);
   const [feedback, setFeedback] = useState<string>(
     'Pick a word on the left, then match its English meaning on the right.'
   );
@@ -58,8 +60,13 @@ export const WordGame: React.FC<WordGameProps> = ({ onSaveScore }) => {
   const pairs = WORD_SETS[selectedLang];
 
   const shuffledEnglish = useMemo(() => {
-    return [...pairs].sort((a, b) => a.english.localeCompare(b.english));
-  }, [pairs]);
+    const shuffled = [...pairs];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const swapIndex = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[swapIndex]] = [shuffled[swapIndex], shuffled[i]];
+    }
+    return shuffled;
+  }, [pairs, round]);
 
   const handleSelectTarget = (pair: WordPair) => {
     if (matchedIds.includes(pair.id)) return;
@@ -96,12 +103,15 @@ export const WordGame: React.FC<WordGameProps> = ({ onSaveScore }) => {
     setMatchedIds([]);
     setAttempts(0);
     setScore(0);
+    setRound((currentRound) => currentRound + 1);
+    setUseFallbackBanner(false);
     setFeedback('Pick a word on the left, then match its English meaning on the right.');
   };
 
   const completed = matchedIds.length === pairs.length;
   const bannerImg =
     selectedLang === 'Kiswahili (Swahili)' ? nairobiMarketImg : childrenWordGameImg;
+  const displayedBannerImg = useFallbackBanner ? childrenWordGameImg : bannerImg;
 
   return (
     <div className="bg-white border border-[#E5E3DC] rounded-2xl p-6 sm:p-8 space-y-6">
@@ -118,13 +128,9 @@ export const WordGame: React.FC<WordGameProps> = ({ onSaveScore }) => {
 
         <div className="lg:col-span-4 flex flex-col sm:flex-row lg:flex-col items-start sm:items-center lg:items-end justify-between gap-3">
           <img
-            src={bannerImg}
+            src={displayedBannerImg}
             alt="Interactive word and vocabulary learning board"
-            onError={(e) => {
-              if (e.currentTarget.src !== childrenWordGameImg) {
-                e.currentTarget.src = childrenWordGameImg;
-              }
-            }}
+            onError={() => setUseFallbackBanner(true)}
             className="w-full sm:w-40 h-20 object-cover rounded-xl border border-[#E5E3DC]"
           />
           <div className="flex items-center gap-2">

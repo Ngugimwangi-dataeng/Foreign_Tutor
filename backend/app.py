@@ -1,14 +1,8 @@
 #!/usr/bin/env python3
-"""
-LughaSmart Pure-Python Backend Server
-- PostgreSQL-backed persistence through psycopg 3
-- Bound to 127.0.0.1:8765 (avoids sandbox port 8000 and ingress port 8080/3000)
-- Strict RBAC enforcement (403 Forbidden on /api/tutor/* for non-tutor roles)
-"""
+
 
 from __future__ import annotations
 
-import io
 import base64
 import binascii
 import hashlib
@@ -19,13 +13,13 @@ import os
 import random
 import re
 import secrets
-import tarfile
 import threading
 import time
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -45,6 +39,11 @@ load_dotenv(ROOT_DIR / ".env")
 
 DB_LOCK = threading.RLock()
 PASSWORD_HASH_ITERATIONS = 600_000
+SESSION_COOKIE_NAME = "lugha_session"
+SESSION_MAX_AGE_SECONDS = 8 * 60 * 60
+# Used only to identify and force rotation of hashes created by the old fallback.
+LEGACY_DEFAULT_TUTOR_PASSWORD = "password123"
+LEGACY_DEFAULT_TUTOR_PIN = "202688"
 
 # In-memory rate limiter for Tutor/Admin 3-factor login (5 failed attempts -> 30s lockout)
 TUTOR_LOGIN_LOCK = threading.Lock()
@@ -135,6 +134,51 @@ def verify_password(password: str, password_hash: str) -> bool:
     return False
 
 
+def session_signing_key() -> bytes:
+    secret = os.environ.get("AUTH_SESSION_SECRET", "")
+    key = secret.encode("utf-8")
+    if len(key) < 32:
+        raise RuntimeError("AUTH_SESSION_SECRET must contain at least 32 bytes.")
+    return key
+
+
+def create_session_token(uid: str) -> str:
+    expires_at = int(time.time()) + SESSION_MAX_AGE_SECONDS
+    payload = f"{uid}.{expires_at}"
+    signature = hmac.new(
+        session_signing_key(), payload.encode("utf-8"), hashlib.sha256
+    ).digest()
+    encoded_signature = base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
+    return f"{payload}.{encoded_signature}"
+
+
+def session_uid_from_token(token: str) -> str | None:
+    parts = token.split(".")
+    if (
+        len(parts) != 3
+        or not re.fullmatch(r"[A-Za-z0-9_-]+", parts[0])
+        or not re.fullmatch(r"[A-Za-z0-9_-]+", parts[2])
+    ):
+        return None
+    uid, expires_at_text, provided_signature = parts
+    try:
+        expires_at = int(expires_at_text)
+    except ValueError:
+        return None
+
+    now = int(time.time())
+    if expires_at <= now or expires_at > now + SESSION_MAX_AGE_SECONDS:
+        return None
+
+    payload = f"{uid}.{expires_at_text}"
+    expected_signature = base64.urlsafe_b64encode(
+        hmac.new(session_signing_key(), payload.encode("utf-8"), hashlib.sha256).digest()
+    ).decode("ascii").rstrip("=")
+    if not hmac.compare_digest(provided_signature, expected_signature):
+        return None
+    return uid
+
+
 def auth_user_payload(row: dict) -> dict:
     created_at = row["created_at"]
     if isinstance(created_at, (date, datetime)):
@@ -210,21 +254,57 @@ def init_db() -> None:
                 conn.execute(statement)
 
             tutor_row = conn.execute(
-                "SELECT id, password_hash, admin_pin_hash FROM users WHERE LOWER(email) = %s",
+                """
+                SELECT id, password_hash, admin_pin_hash
+                FROM users
+                WHERE LOWER(email) = %s
+                """,
                 ("amina.wambui@lughasmart.ac.ke",),
             ).fetchone()
             if tutor_row:
-                default_pw = os.environ.get("SEED_TUTOR_PASSWORD", "password123")
-                default_pin = os.environ.get("SEED_TUTOR_PIN", "202688")
-                if tutor_row["password_hash"] == "scrypt$replace_with_real_hash":
+                password_needs_rotation = (
+                    tutor_row["password_hash"] == "scrypt$replace_with_real_hash"
+                    or verify_password(
+                        LEGACY_DEFAULT_TUTOR_PASSWORD, tutor_row["password_hash"]
+                    )
+                )
+                pin_needs_rotation = (
+                    tutor_row["admin_pin_hash"] == "scrypt$replace_with_pin_hash"
+                    or verify_password(
+                        LEGACY_DEFAULT_TUTOR_PIN, tutor_row["admin_pin_hash"] or ""
+                    )
+                )
+                if password_needs_rotation:
+                    seed_password = os.environ.get("SEED_TUTOR_PASSWORD", "")
+                    if len(seed_password) < 16:
+                        raise RuntimeError(
+                            "Set a unique SEED_TUTOR_PASSWORD of at least 16 characters "
+                            "to initialize or rotate the tutor account."
+                        )
                     conn.execute(
                         "UPDATE users SET password_hash = %s WHERE id = %s",
-                        (hash_password(default_pw), tutor_row["id"]),
+                        (hash_password(seed_password), tutor_row["id"]),
                     )
-                if tutor_row["admin_pin_hash"] == "scrypt$replace_with_pin_hash":
+                if pin_needs_rotation:
+                    seed_pin = os.environ.get("SEED_TUTOR_PIN", "")
+                    if (
+                        not re.fullmatch(r"\d{6}", seed_pin)
+                        or seed_pin
+                        in {
+                            "000000",
+                            "111111",
+                            "123456",
+                            LEGACY_DEFAULT_TUTOR_PIN,
+                            "654321",
+                        }
+                    ):
+                        raise RuntimeError(
+                            "Set a non-default six-digit SEED_TUTOR_PIN to initialize "
+                            "or rotate the tutor account."
+                        )
                     conn.execute(
                         "UPDATE users SET admin_pin_hash = %s WHERE id = %s",
-                        (hash_password(default_pin), tutor_row["id"]),
+                        (hash_password(seed_pin), tutor_row["id"]),
                     )
 
             conn.commit()
@@ -272,21 +352,22 @@ def log_audit(
     return str(cursor.fetchone()["id"])
 
 
-SCHEMA_SQL_DISPLAY = "-- Canonical PostgreSQL schema is maintained in schema.sql."
-
-
 class LughaHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args) -> None:
         pass
 
-    def _send_json(self, payload: dict, status: int = 200) -> None:
+    def _send_json(
+        self, payload: dict, status: int = 200, set_cookie: str | None = None
+    ) -> None:
         body = json.dumps(payload, default=json_default).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if set_cookie:
+            self.send_header("Set-Cookie", set_cookie)
         self.end_headers()
         self.wfile.write(body)
 
@@ -300,51 +381,102 @@ class LughaHandler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, json.JSONDecodeError):
             return {}
 
-    def _actor_email(self) -> str:
-        return (self.headers.get("x-user-email") or "amina.wambui@lughasmart.ac.ke").strip()
+    def _session_cookie(self, uid: str | None = None) -> str:
+        if uid is None:
+            cookie = (
+                f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; "
+                "Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+            )
+        else:
+            secure = "; Secure" if os.environ.get("NODE_ENV") == "production" else ""
+            cookie = (
+                f"{SESSION_COOKIE_NAME}={create_session_token(uid)}; Path=/; HttpOnly; "
+                f"SameSite=Strict; Max-Age={SESSION_MAX_AGE_SECONDS}{secure}"
+            )
+        return cookie
 
-    def _actor_user_id(self, conn: DatabaseConnection) -> int | None:
-        row = conn.execute(
-            "SELECT id FROM users WHERE LOWER(email) = %s",
-            (self._actor_email().lower(),),
-        ).fetchone()
-        return int(row["id"]) if row else None
+    def _authenticated_user(self) -> dict | None:
+        if hasattr(self, "_authenticated_user_cache"):
+            return self._authenticated_user_cache
 
-    def _require_tutor(self) -> bool:
-        user_role = (self.headers.get("x-user-role") or "student").strip().lower()
-        user_email = (self.headers.get("x-user-email") or "anonymous").strip()
-        if user_role == "tutor":
-            return True
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            self._authenticated_user_cache = None
+            return None
+        morsel = cookie.get(SESSION_COOKIE_NAME)
+        uid = session_uid_from_token(morsel.value) if morsel else None
+        if not uid:
+            self._authenticated_user_cache = None
+            return None
 
         with DB_LOCK:
             conn = get_conn()
             try:
-                audit_id = log_audit(
-                    conn,
-                    user_email=user_email,
-                    role=user_role,
-                    endpoint=self.path,
-                    action="RBAC_SECURITY_VIOLATION_ATTEMPT",
-                    status="403_FORBIDDEN",
-                    details=f"Access Denied: User with role '{user_role}' strictly prohibited from tutor management pathways.",
-                )
-                conn.commit()
+                user = conn.execute(
+                    """
+                    SELECT id, uid, full_name, email, role, is_admin, is_active, created_at
+                    FROM users
+                    WHERE uid = %s AND is_active = TRUE
+                    """,
+                    (uid,),
+                ).fetchone()
             finally:
                 conn.close()
+        self._authenticated_user_cache = user
+        return user
 
-        self._send_json(
-            {
-                "error": "Forbidden (HTTP 403)",
-                "message": "Direct URL manipulation or unauthorized pathway detected. Tutor console is restricted to certified educators.",
-                "security_event_id": audit_id,
-            },
-            status=HTTPStatus.FORBIDDEN,
+    def _origin_is_same(self) -> bool:
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True
+        try:
+            parsed_origin = urlparse(origin)
+        except ValueError:
+            return False
+        request_host = (
+            self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ""
         )
-        return False
+        return (
+            parsed_origin.scheme in {"http", "https"}
+            and bool(request_host)
+            and parsed_origin.netloc.casefold() == request_host.casefold()
+        )
+
+    def _actor_email(self) -> str:
+        actor = self._authenticated_user()
+        if not actor:
+            raise RuntimeError("Authenticated user required for audit attribution.")
+        return str(actor["email"])
+
+    def _actor_user_id(self) -> int:
+        actor = self._authenticated_user()
+        if not actor:
+            raise RuntimeError("Authenticated user required for actor attribution.")
+        return int(actor["id"])
+
+    def _require_tutor(self) -> bool:
+        actor = self._authenticated_user()
+        if not actor:
+            self._send_json({"error": "Authentication required."}, status=401)
+            return False
+        if actor["role"] != "tutor" or not actor["is_admin"]:
+            self._send_json({"error": "Tutor access required."}, status=HTTPStatus.FORBIDDEN)
+            return False
+        return True
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+
+        if path == "/api/auth/session":
+            actor = self._authenticated_user()
+            if not actor:
+                self._send_json({"error": "Authentication required."}, status=401)
+                return
+            self._send_json({"user": auth_user_payload(actor)})
+            return
 
         if path == "/api/health":
             self._send_json(
@@ -369,10 +501,25 @@ class LughaHandler(BaseHTTPRequestHandler):
         m_user = re.fullmatch(r"/api/user/(\d+)/state", path)
         if m_user:
             user_id = int(m_user.group(1))
+            actor = self._authenticated_user()
+            if not actor:
+                self._send_json({"error": "Authentication required."}, status=401)
+                return
+            is_tutor = actor["role"] == "tutor" and actor["is_admin"]
+            if not is_tutor and int(actor["id"]) != user_id:
+                self._send_json({"error": "Access denied."}, status=HTTPStatus.FORBIDDEN)
+                return
             with DB_LOCK:
                 conn = get_conn()
                 try:
-                    user_row = conn.execute("SELECT * FROM users WHERE id = %s", (user_id,)).fetchone()
+                    user_row = conn.execute(
+                        """
+                        SELECT id, uid, full_name, email, role, is_admin, country_code,
+                               is_active, last_login_at, created_at
+                        FROM users WHERE id = %s
+                        """,
+                        (user_id,),
+                    ).fetchone()
                     if not user_row:
                         self._send_json({"error": "User not found"}, status=404)
                         return
@@ -418,7 +565,12 @@ class LughaHandler(BaseHTTPRequestHandler):
                     for row in completed:
                         enr = row_to_enrollment(row)
                         student = conn.execute(
-                            "SELECT * FROM users WHERE id = %s", (enr["student_id"],)
+                            """
+                            SELECT id, uid, full_name, email, role, is_admin,
+                                   country_code, is_active, created_at
+                            FROM users WHERE id = %s
+                            """,
+                            (enr["student_id"],),
                         ).fetchone()
                         course = conn.execute(
                             "SELECT * FROM courses WHERE id = %s", (enr["course_id"],)
@@ -559,38 +711,13 @@ class LughaHandler(BaseHTTPRequestHandler):
                     conn.close()
             return
 
-        if path == "/api/db/schema":
-            with DB_LOCK:
-                conn = get_conn()
-                try:
-                    users = [dict(r) for r in conn.execute("SELECT * FROM users ORDER BY id ASC")]
-                    courses = [dict(r) for r in conn.execute("SELECT * FROM courses ORDER BY id ASC")]
-                    enrollments = [
-                        row_to_enrollment(r)
-                        for r in conn.execute("SELECT * FROM enrollments ORDER BY id ASC")
-                    ]
-                    audit_logs = [
-                        dict(r)
-                        for r in conn.execute(
-                            "SELECT * FROM security_audit_logs ORDER BY created_at DESC"
-                        )
-                    ]
-                    self._send_json(
-                        {
-                            "schema_sql": SCHEMA_SQL_DISPLAY,
-                            "tables": {
-                                "users": users,
-                                "courses": courses,
-                                "enrollments": enrollments,
-                                "audit_logs": audit_logs,
-                            },
-                        }
-                    )
-                finally:
-                    conn.close()
+        if path in {"/api/db/schema", "/api/django-files", "/api/django-archive"}:
+            self._send_json({"error": "Endpoint not found"}, status=404)
             return
 
         if path == "/api/security/audit-logs":
+            if not self._require_tutor():
+                return
             with DB_LOCK:
                 conn = get_conn()
                 try:
@@ -603,55 +730,6 @@ class LughaHandler(BaseHTTPRequestHandler):
                     self._send_json({"logs": logs})
                 finally:
                     conn.close()
-            return
-
-        if path == "/api/django-files":
-            if not DJANGO_DIR.exists():
-                self._send_json({"error": "lugha_tutor directory not found"}, status=404)
-                return
-            collected = []
-            for file_path in sorted(DJANGO_DIR.rglob("*")):
-                if not file_path.is_file():
-                    continue
-                parts = file_path.relative_to(DJANGO_DIR).parts
-                if any(p in (".git", "__pycache__", ".venv") for p in parts):
-                    continue
-                rel = "/".join(parts)
-                content = file_path.read_text(encoding="utf-8", errors="replace")
-                collected.append(
-                    {
-                        "path": rel,
-                        "content": content,
-                        "size": len(content.encode("utf-8")),
-                    }
-                )
-            self._send_json(
-                {
-                    "root": "lugha_tutor",
-                    "branch": "main",
-                    "file_count": len(collected),
-                    "files": collected,
-                }
-            )
-            return
-
-        if path == "/api/django-archive":
-            if not DJANGO_DIR.exists():
-                self._send_json({"error": "lugha_tutor directory not found"}, status=404)
-                return
-            buf = io.BytesIO()
-            with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-                tar.add(str(DJANGO_DIR), arcname="lugha_tutor")
-            payload = buf.getvalue()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/gzip")
-            self.send_header(
-                "Content-Disposition",
-                'attachment; filename="lugha_tutor_django_repo.tar.gz"',
-            )
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
             return
 
         if path.startswith("/public/"):
@@ -693,6 +771,24 @@ class LughaHandler(BaseHTTPRequestHandler):
         path = parsed.path
         body = self._read_json()
 
+        if not self._origin_is_same():
+            self._send_json({"error": "Cross-origin request rejected."}, status=403)
+            return
+
+        if path == "/api/auth/logout":
+            self._send_json(
+                {"success": True},
+                set_cookie=self._session_cookie(),
+            )
+            return
+
+        if path in {"/api/payments/mpesa/stkpush", "/api/payments/visa/charge"}:
+            self._send_json(
+                {"error": "Unverified legacy payment endpoints are disabled."},
+                status=HTTPStatus.GONE,
+            )
+            return
+
         if path == "/api/auth/register":
             full_name = str(body.get("fullName") or "").strip()
             email = str(body.get("email") or "").strip().lower()
@@ -725,7 +821,11 @@ class LughaHandler(BaseHTTPRequestHandler):
                         (user_uid, full_name, email, password_hash),
                     ).fetchone()
                     conn.commit()
-                    self._send_json({"user": auth_user_payload(row)}, status=201)
+                    self._send_json(
+                        {"user": auth_user_payload(row)},
+                        status=201,
+                        set_cookie=self._session_cookie(row["uid"]),
+                    )
                 except psycopg.errors.UniqueViolation:
                     conn.rollback()
                     self._send_json(
@@ -774,7 +874,10 @@ class LughaHandler(BaseHTTPRequestHandler):
                         (row["uid"],),
                     )
                     conn.commit()
-                    self._send_json({"user": auth_user_payload(row)})
+                    self._send_json(
+                        {"user": auth_user_payload(row)},
+                        set_cookie=self._session_cookie(row["uid"]),
+                    )
                 finally:
                     conn.close()
             return
@@ -889,20 +992,40 @@ class LughaHandler(BaseHTTPRequestHandler):
                         details=f"3-Factor Tutor/Admin verification succeeded for {row['full_name']}.",
                     )
                     conn.commit()
-                    self._send_json({"user": auth_user_payload(row)})
+                    self._send_json(
+                        {"user": auth_user_payload(row)},
+                        set_cookie=self._session_cookie(row["uid"]),
+                    )
                 finally:
                     conn.close()
             return
 
         if path == "/api/student/readiness":
-            student_id = int(body.get("student_id") or 0)
+            actor = self._authenticated_user()
+            if not actor:
+                self._send_json({"error": "Authentication required."}, status=401)
+                return
+            if actor["role"] != "student":
+                self._send_json({"error": "Student account required."}, status=403)
+                return
+            student_id = int(actor["id"])
             course_id = str(body.get("course_id") or "")
-            is_ready = bool(body.get("is_ready"))
+            is_ready = body.get("is_ready")
+            if not course_id or not isinstance(is_ready, bool):
+                self._send_json(
+                    {"error": "course_id and a boolean is_ready value are required."},
+                    status=400,
+                )
+                return
             with DB_LOCK:
                 conn = get_conn()
                 try:
                     row = conn.execute(
-                        "SELECT id FROM enrollments WHERE student_id = %s AND course_id = %s",
+                        """
+                        SELECT id FROM enrollments
+                        WHERE student_id = %s AND course_id = %s
+                          AND payment_status = 'completed'
+                        """,
                         (student_id, course_id),
                     ).fetchone()
                     if not row:
@@ -929,15 +1052,32 @@ class LughaHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/student/preferred-slot":
-            student_id = int(body.get("student_id") or 0)
+            actor = self._authenticated_user()
+            if not actor:
+                self._send_json({"error": "Authentication required."}, status=401)
+                return
+            if actor["role"] != "student":
+                self._send_json({"error": "Student account required."}, status=403)
+                return
+            student_id = int(actor["id"])
             course_id = str(body.get("course_id") or "")
-            slot_label = body.get("slot_label") or ""
-            next_time = body.get("next_time") or ""
+            slot_label = str(body.get("slot_label") or "").strip()
+            next_time = str(body.get("next_time") or "").strip()
+            if not course_id or len(slot_label) > 150 or len(next_time) > 150:
+                self._send_json(
+                    {"error": "A valid course_id and schedule values are required."},
+                    status=400,
+                )
+                return
             with DB_LOCK:
                 conn = get_conn()
                 try:
                     row = conn.execute(
-                        "SELECT id FROM enrollments WHERE student_id = %s AND course_id = %s",
+                        """
+                        SELECT id FROM enrollments
+                        WHERE student_id = %s AND course_id = %s
+                          AND payment_status = 'completed'
+                        """,
                         (student_id, course_id),
                     ).fetchone()
                     if not row:
@@ -962,239 +1102,6 @@ class LughaHandler(BaseHTTPRequestHandler):
                             "enrollment": enr,
                             "preferred_time_slot": enr["preferred_time_slot"],
                             "next_live_session": enr["next_live_session"],
-                        }
-                    )
-                finally:
-                    conn.close()
-            return
-
-        if path == "/api/payments/mpesa/stkpush":
-            student_id = body.get("student_id")
-            course_id = body.get("course_id")
-            phone_number = body.get("phone_number")
-            if not phone_number or not course_id or not student_id:
-                self._send_json({"error": "Missing required checkout parameters"}, status=400)
-                return
-            student_id = int(student_id)
-            course_id = str(course_id)
-            plan_type = body.get("plan_type") or "per_session"
-            if plan_type not in {"per_session", "monthly_pass"}:
-                self._send_json({"error": "Invalid plan type"}, status=400)
-                return
-
-            with DB_LOCK:
-                conn = get_conn()
-                try:
-                    course = conn.execute(
-                        "SELECT * FROM courses WHERE id = %s", (course_id,)
-                    ).fetchone()
-                    if not course:
-                        self._send_json({"error": "Course not found"}, status=404)
-                        return
-                    amount_kes = (
-                        course["monthly_pass_price_kes"]
-                        if plan_type == "monthly_pass"
-                        else course["per_session_price_kes"]
-                    )
-                    jitsi_room_url = f"https://meet.jit.si/{course['jitsi_room_name']}"
-                    student = conn.execute(
-                        "SELECT email FROM users WHERE id = %s", (student_id,)
-                    ).fetchone()
-                    user_email = student["email"] if student else "student@example.com"
-
-                    checkout_request_id = (
-                        f"ws_CO_{int(time.time() * 1000)}_{random.randint(100000, 999999)}"
-                    )
-                    merchant_request_id = "29384-938201-1"
-                    mpesa_receipt = f"QK{random.randint(10000000, 99999999)}"
-
-                    existing = conn.execute(
-                        "SELECT id FROM enrollments WHERE student_id = %s AND course_id = %s",
-                        (student_id, course_id),
-                    ).fetchone()
-                    if existing:
-                        conn.execute(
-                            """
-                            UPDATE enrollments
-                            SET plan_type = %s, amount_kes = %s, payment_status = 'completed',
-                                payment_method = 'mpesa', transaction_ref = %s,
-                                jitsi_room_url = %s, is_ready_for_class = TRUE,
-                                payment_verified_by_tutor = TRUE
-                            WHERE id = %s
-                            """,
-                            (
-                                plan_type,
-                                amount_kes,
-                                mpesa_receipt,
-                                jitsi_room_url,
-                                existing["id"],
-                            ),
-                        )
-                        enr_id = existing["id"]
-                    else:
-                        enr_id = f"enr_{int(time.time() * 1000)}_{random.randint(100, 999)}"
-                        conn.execute(
-                            """
-                            INSERT INTO enrollments (
-                                id, student_id, course_id, plan_type, amount_kes,
-                                payment_method, transaction_ref, payment_status,
-                                jitsi_room_url, is_ready_for_class, enrolled_at,
-                                payment_verified_by_tutor, tutor_confirmation_notes
-                            ) VALUES (
-                                %s, %s, %s, %s, %s, 'mpesa', %s, 'completed',
-                                %s, TRUE, %s, TRUE, %s
-                            )
-                            """,
-                            (
-                                enr_id,
-                                student_id,
-                                course_id,
-                                plan_type,
-                                amount_kes,
-                                mpesa_receipt,
-                                jitsi_room_url,
-                                now_str(),
-                                f"Safaricom Daraja STK Push verified under receipt {mpesa_receipt}.",
-                            ),
-                        )
-
-                    log_audit(
-                        conn,
-                        user_email=user_email,
-                        role="student",
-                        endpoint="/api/payments/mpesa/stkpush",
-                        action="DARAJA_PAYMENT_VERIFIED",
-                        status="200_OK",
-                        details=f"Safaricom M-Pesa STK Push completed: KES {amount_kes} confirmed under receipt {mpesa_receipt}. Course {course_id} unlocked instantly.",
-                    )
-                    conn.commit()
-                    enr = row_to_enrollment(
-                        conn.execute("SELECT * FROM enrollments WHERE id = %s", (enr_id,)).fetchone()
-                    )
-                    self._send_json(
-                        {
-                            "ResponseCode": "0",
-                            "ResponseDescription": "Success. Request accepted for processing",
-                            "MerchantRequestID": merchant_request_id,
-                            "CheckoutRequestID": checkout_request_id,
-                            "CustomerMessage": f"Success! KES {amount_kes} received via M-Pesa from {phone_number}. Instant enrollment activated.",
-                            "MpesaReceiptNumber": mpesa_receipt,
-                            "course_id": course_id,
-                            "student_id": student_id,
-                            "enrollment": enr,
-                        }
-                    )
-                finally:
-                    conn.close()
-            return
-
-        if path == "/api/payments/visa/charge":
-            student_id = body.get("student_id")
-            course_id = body.get("course_id")
-            card_number = str(body.get("card_number") or "")
-            if not card_number or not student_id or not course_id:
-                self._send_json({"error": "Missing credit card parameters"}, status=400)
-                return
-            student_id = int(student_id)
-            course_id = str(course_id)
-            plan_type = body.get("plan_type") or "per_session"
-            if plan_type not in {"per_session", "monthly_pass"}:
-                self._send_json({"error": "Invalid plan type"}, status=400)
-                return
-            auth_code = f"AUTH_VI_{random.randint(100000, 999999)}"
-            masked_card = f"•••• •••• •••• {card_number[-4:]}"
-
-            with DB_LOCK:
-                conn = get_conn()
-                try:
-                    course = conn.execute(
-                        "SELECT * FROM courses WHERE id = %s", (course_id,)
-                    ).fetchone()
-                    if not course:
-                        self._send_json({"error": "Course not found"}, status=404)
-                        return
-                    amount_kes = (
-                        course["monthly_pass_price_kes"]
-                        if plan_type == "monthly_pass"
-                        else course["per_session_price_kes"]
-                    )
-                    jitsi_room_url = f"https://meet.jit.si/{course['jitsi_room_name']}"
-                    student = conn.execute(
-                        "SELECT email FROM users WHERE id = %s", (student_id,)
-                    ).fetchone()
-                    user_email = student["email"] if student else "student@example.com"
-
-                    existing = conn.execute(
-                        "SELECT id FROM enrollments WHERE student_id = %s AND course_id = %s",
-                        (student_id, course_id),
-                    ).fetchone()
-                    if existing:
-                        conn.execute(
-                            """
-                            UPDATE enrollments
-                            SET plan_type = %s, amount_kes = %s, payment_status = 'completed',
-                                payment_method = 'visa', transaction_ref = %s,
-                                jitsi_room_url = %s, is_ready_for_class = TRUE,
-                                payment_verified_by_tutor = TRUE
-                            WHERE id = %s
-                            """,
-                            (
-                                plan_type,
-                                amount_kes,
-                                auth_code,
-                                jitsi_room_url,
-                                existing["id"],
-                            ),
-                        )
-                        enr_id = existing["id"]
-                    else:
-                        enr_id = f"enr_{int(time.time() * 1000)}_{random.randint(100, 999)}"
-                        conn.execute(
-                            """
-                            INSERT INTO enrollments (
-                                id, student_id, course_id, plan_type, amount_kes,
-                                payment_method, transaction_ref, payment_status,
-                                jitsi_room_url, is_ready_for_class, enrolled_at,
-                                payment_verified_by_tutor, tutor_confirmation_notes
-                            ) VALUES (
-                                %s, %s, %s, %s, %s, 'visa', %s, 'completed',
-                                %s, TRUE, %s, TRUE, %s
-                            )
-                            """,
-                            (
-                                enr_id,
-                                student_id,
-                                course_id,
-                                plan_type,
-                                amount_kes,
-                                auth_code,
-                                jitsi_room_url,
-                                now_str(),
-                                f"Visa 3D-Secure settled ({auth_code}).",
-                            ),
-                        )
-
-                    log_audit(
-                        conn,
-                        user_email=user_email,
-                        role="student",
-                        endpoint="/api/payments/visa/charge",
-                        action="VISA_3DS_PAYMENT_SETTLED",
-                        status="200_OK",
-                        details=f"Visa/Mastercard 3D-Secure payment verified: KES {amount_kes} processed ({masked_card}). Course {course_id} granted.",
-                    )
-                    conn.commit()
-                    enr = row_to_enrollment(
-                        conn.execute("SELECT * FROM enrollments WHERE id = %s", (enr_id,)).fetchone()
-                    )
-                    self._send_json(
-                        {
-                            "success": True,
-                            "auth_code": auth_code,
-                            "masked_card": masked_card,
-                            "amount_kes": amount_kes,
-                            "message": "Card authenticated via 3D Secure. Instant access granted.",
-                            "enrollment": enr,
                         }
                     )
                 finally:
@@ -1308,7 +1215,7 @@ class LughaHandler(BaseHTTPRequestHandler):
                         str(body.get("jitsi_room_url") or "").strip()
                         or f"https://meet.jit.si/{course['jitsi_room_name']}"
                     )
-                    actor_id = self._actor_user_id(conn)
+                    actor_id = self._actor_user_id()
 
                     row = conn.execute(
                         """
@@ -1369,7 +1276,7 @@ class LughaHandler(BaseHTTPRequestHandler):
             with DB_LOCK:
                 conn = get_conn()
                 try:
-                    actor_id = self._actor_user_id(conn)
+                    actor_id = self._actor_user_id()
                     row = conn.execute(
                         """
                         UPDATE live_sessions
@@ -1416,7 +1323,7 @@ class LughaHandler(BaseHTTPRequestHandler):
                         return
 
                     notif_id = f"email_{int(time.time() * 1000)}_{random.randint(100, 999)}"
-                    actor_id = self._actor_user_id(conn)
+                    actor_id = self._actor_user_id()
                     row = conn.execute(
                         """
                         INSERT INTO class_email_notifications (
@@ -1472,7 +1379,7 @@ class LughaHandler(BaseHTTPRequestHandler):
                         return
 
                     mat_id = f"mat_{int(time.time() * 1000)}_{random.randint(100, 999)}"
-                    actor_id = self._actor_user_id(conn)
+                    actor_id = self._actor_user_id()
                     row = conn.execute(
                         """
                         INSERT INTO shared_materials (
@@ -1527,7 +1434,7 @@ class LughaHandler(BaseHTTPRequestHandler):
                         return
 
                     test_id = f"test_{int(time.time() * 1000)}_{random.randint(100, 999)}"
-                    actor_id = self._actor_user_id(conn)
+                    actor_id = self._actor_user_id()
                     test_row = conn.execute(
                         """
                         INSERT INTO tests (
@@ -1748,10 +1655,17 @@ class LughaHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/audio/submit":
-            student_id = body.get("student_id")
+            actor = self._authenticated_user()
+            if not actor:
+                self._send_json({"error": "Authentication required."}, status=401)
+                return
+            if actor["role"] != "student":
+                self._send_json({"error": "Student account required."}, status=403)
+                return
+            student_id = actor["id"]
             course_id = body.get("course_id")
-            if not student_id or not course_id:
-                self._send_json({"error": "Student and course are required"}, status=400)
+            if not course_id:
+                self._send_json({"error": "Course is required"}, status=400)
                 return
             student_id = int(student_id)
             course_id = str(course_id)
@@ -1770,6 +1684,17 @@ class LughaHandler(BaseHTTPRequestHandler):
             with DB_LOCK:
                 conn = get_conn()
                 try:
+                    enrollment = conn.execute(
+                        """
+                        SELECT 1 FROM enrollments
+                        WHERE student_id = %s AND course_id = %s
+                          AND payment_status = 'completed'
+                        """,
+                        (student_id, course_id),
+                    ).fetchone()
+                    if not enrollment:
+                        self._send_json({"error": "Completed enrollment required."}, status=403)
+                        return
                     conn.execute(
                         """
                         INSERT INTO audio_submissions (
@@ -1838,6 +1763,7 @@ class LughaHandler(BaseHTTPRequestHandler):
 
 
 def run_server() -> None:
+    session_signing_key()
     init_db()
     host = os.environ.get("PYTHON_HOST", "127.0.0.1")
     port = int(os.environ.get("PYTHON_PORT", "8765"))

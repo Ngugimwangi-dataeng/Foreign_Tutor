@@ -378,8 +378,6 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-user-role': 'tutor',
-          'x-user-email': currentUser.email,
         },
         body: JSON.stringify({
           enrollment_id: enrollmentId,
@@ -575,8 +573,6 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-user-role': 'tutor',
-            'x-user-email': currentUser.email,
           },
           body: JSON.stringify({
             course_id: course.id,
@@ -635,8 +631,6 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-user-role': 'tutor',
-          'x-user-email': currentUser.email,
         },
         body: JSON.stringify({
           submission_id: submissionId,
