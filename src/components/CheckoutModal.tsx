@@ -21,6 +21,8 @@ interface CheckoutModalProps {
     amountKes: number;
     paymentMethod: PaymentMethod;
     transactionRef: string;
+    enrollmentId: string;
+    expiresAt: string | null;
   }) => void;
 }
 
@@ -34,12 +36,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 }: CheckoutModalProps) => {
   const [planType, setPlanType] = useState<PlanType>('monthly_pass');
   const [method, setMethod] = useState<PaymentMethod>('mpesa');
-  const [phone, setPhone] = useState('254712345678');
   const [processing, setProcessing] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [paystackRef, setPaystackRef] = useState<string>('');
   const [authUrl, setAuthUrl] = useState<string>('');
   const [receiptRef, setReceiptRef] = useState<string | null>(null);
+  const [receiptAmountKes, setReceiptAmountKes] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const amountKes =
@@ -61,10 +63,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     e.preventDefault();
     setErrorMsg(null);
 
-    if (method === 'mpesa' && phone.trim().length < 9) {
-      setErrorMsg('Please enter a valid Safaricom M-Pesa phone number (e.g. 254712345678).');
-      return;
-    }
     setProcessing(true);
     playAudioChime('stk_prompt');
 
@@ -74,11 +72,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: currentUser.email,
-          amountKes,
           courseId: course.id,
-          studentUid: currentUser.uid,
           planType,
-          phone: method === 'mpesa' ? phone.trim() : '',
+          paymentMethod: method,
         }),
       });
 
@@ -109,7 +105,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     setVerifying(true);
 
     try {
-      const res = await fetch(`/api/paystack/verify/${encodeURIComponent(refToCheck)}`);
+      const res = await fetch('/api/paystack/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reference: refToCheck }),
+      });
       const data = await res.json();
 
       if (!res.ok || data?.status !== 'success') {
@@ -120,17 +120,45 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         );
       }
 
+      const verifiedEnrollment = data.enrollment as
+        | Record<string, unknown>
+        | undefined;
+      const verifiedCourseId = String(verifiedEnrollment?.course_id ?? '');
+      const verifiedPlan = verifiedEnrollment?.plan_type;
+      const verifiedMethod = data.payment_method;
+      const verifiedEnrollmentId = String(verifiedEnrollment?.id ?? '');
+      const verifiedExpiresAt = verifiedEnrollment?.expires_at;
+      if (
+        !verifiedEnrollment ||
+        !verifiedEnrollmentId ||
+        verifiedCourseId !== course.id ||
+        (verifiedPlan !== 'monthly_pass' && verifiedPlan !== 'per_session') ||
+        (verifiedMethod !== 'mpesa' && verifiedMethod !== 'visa') ||
+        !Number.isFinite(Number(data.amount_kes)) ||
+        (verifiedPlan === 'monthly_pass' && typeof verifiedExpiresAt !== 'string')
+      ) {
+        throw new Error('The verified payment does not match this course checkout.');
+      }
+
       sessionStorage.removeItem(PENDING_REF_KEY);
       const verifiedRef: string = data.reference || refToCheck;
 
+      setPlanType(verifiedPlan);
+      setMethod(verifiedMethod);
+      setReceiptAmountKes(Number(data.amount_kes));
       setReceiptRef(verifiedRef);
       playAudioChime('success');
       onCompleteEnrollment({
         course,
-        planType,
-        amountKes,
-        paymentMethod: method,
+        planType: verifiedPlan,
+        amountKes: Number(data.amount_kes),
+        paymentMethod: verifiedMethod,
         transactionRef: verifiedRef,
+        enrollmentId: verifiedEnrollmentId,
+        expiresAt:
+          typeof verifiedExpiresAt === 'string'
+            ? verifiedExpiresAt
+            : null,
       });
     } catch (err) {
       setErrorMsg((err as Error).message);
@@ -172,13 +200,13 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               </h3>
               <p className="text-xs text-[#52525B] max-w-sm mx-auto leading-relaxed">
                 {planType === 'monthly_pass'
-                  ? 'Your Monthly Unlimited Pass is active. You have unrestricted access to all live Jitsi classes, audio catch-up recordings, and PDFs for 30 days.'
+                  ? `Your 30-day pass for ${course.languageName} is active. It covers this course only; renew manually before it expires.`
                   : 'Your single-session pass is active. You can launch the Jitsi classroom and download this session’s PDF and audio materials.'}
               </p>
               <div className="p-4 rounded-xl bg-[#FAFAF8] border border-[#E5E3DC] text-left text-xs font-mono space-y-1">
                 <div>Paystack Ref: {receiptRef}</div>
                 <div>Method: {method === 'mpesa' ? 'M-Pesa (Paystack)' : 'Visa / Card (Paystack)'}</div>
-                <div>Amount: KES {amountKes.toLocaleString()}</div>
+                <div>Amount: KES {(receiptAmountKes ?? amountKes).toLocaleString()}</div>
               </div>
               <button
                 onClick={onClose}
@@ -223,14 +251,14 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     }`}
                   >
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold text-[#0F6B4B]">Whole-Month Pass</span>
+                      <span className="text-xs font-semibold text-[#0F6B4B]">30-Day Course Pass</span>
                       <span className="text-[11px] font-semibold text-[#B45309]">Save {discountPct}%</span>
                     </div>
                     <div className="font-mono text-base font-semibold text-[#0F6B4B] tabular-nums mt-1">
                       KES {course.monthlyPassPriceKes.toLocaleString()}
                     </div>
                     <div className="text-[11px] text-[#52525B] mt-1">
-                      Unlimited live classes, audio & PDFs all month
+                      Classes and materials for this course; renew manually
                     </div>
                   </button>
                 </div>
@@ -277,17 +305,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               </div>
 
               {method === 'mpesa' ? (
-                <div>
-                  <label className="block text-xs font-medium text-[#3F3F46] mb-1">
-                    Safaricom M-Pesa Phone Number
-                  </label>
-                  <input
-                    type="text"
-                    value={phone}
-                    onChange={(e) => setPhone(e.target.value)}
-                    placeholder="254712345678"
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-[#D4D4D8] bg-white text-xs font-mono focus:outline-none focus:ring-2 focus:ring-[#0F6B4B]"
-                  />
+                <div className="p-3.5 rounded-xl bg-[#FAFAF8] border border-[#E5E3DC] text-xs text-[#52525B]">
+                  Enter your M-Pesa number securely on Paystack’s checkout page.
                 </div>
               ) : (
                 <div className="p-3.5 rounded-xl bg-[#FAFAF8] border border-[#E5E3DC] text-xs text-[#52525B]">

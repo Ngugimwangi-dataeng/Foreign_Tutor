@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Course,
   CourseQuestion,
@@ -90,7 +90,11 @@ interface StudentEnrollmentAreaProps {
   onSubmitTest: (test: LanguageTest, selectedAnswers: Record<string, number>) => TestSubmission;
   onSubmitAudio: (courseId: string, language: string, phrase: string, score: number) => void;
   onSubmitRating: (rating: Omit<TutorRating, 'id' | 'createdAt'>) => void;
-  onSaveWordGameScore: (languageName: string, score: number, pairsMatched: number) => void;
+  onSaveWordGameScore: (
+    courseId: string,
+    score: number,
+    pairsMatched: number
+  ) => Promise<void>;
 }
 
 export const StudentEnrollmentArea: React.FC<StudentEnrollmentAreaProps> = ({
@@ -129,14 +133,55 @@ export const StudentEnrollmentArea: React.FC<StudentEnrollmentAreaProps> = ({
   const [ratingComment, setRatingComment] = useState('');
   const [ratingCourseId, setRatingCourseId] = useState(courses[0]?.id || 'swahili-adult-101');
   const [ratingSaved, setRatingSaved] = useState(false);
+  const [availableMakeups, setAvailableMakeups] = useState<Record<string, unknown>[]>([]);
+  const [makeupRequests, setMakeupRequests] = useState<Record<string, unknown>[]>([]);
+  const [makeupError, setMakeupError] = useState('');
+  const [requestingMakeup, setRequestingMakeup] = useState<string | null>(null);
 
-  const activeEnrollments = enrollments.filter((e) => e.paymentStatus === 'completed');
-  const hasMonthlyUnlimited = activeEnrollments.some((e) => e.planType === 'monthly_pass');
+  const activeEnrollments = enrollments.filter(
+    (e) =>
+      e.paymentStatus === 'completed' &&
+      (e.planType !== 'monthly_pass' ||
+        (Boolean(e.expiresAt) && Date.parse(e.expiresAt || '') > Date.now()))
+  );
+  const testAccessEnabled =
+    Boolean(currentUser.hasTestAccess) ||
+    activeEnrollments.some((enrollment) => enrollment.isTestAccess);
+  const latestMonthlyPassByCourse = new Map<string, Enrollment>();
+  activeEnrollments
+    .filter((enrollment) => enrollment.planType === 'monthly_pass')
+    .forEach((enrollment) => {
+      const current = latestMonthlyPassByCourse.get(enrollment.courseId);
+      if (
+        !current ||
+        Date.parse(enrollment.expiresAt || '') > Date.parse(current.expiresAt || '')
+      ) {
+        latestMonthlyPassByCourse.set(enrollment.courseId, enrollment);
+      }
+    });
+  const displayEnrollments = activeEnrollments.filter(
+    (enrollment) =>
+      enrollment.planType !== 'monthly_pass' ||
+      latestMonthlyPassByCourse.get(enrollment.courseId)?.id === enrollment.id
+  );
+  const gameCourses = useMemo(
+    () =>
+      courses.filter(
+        (course) =>
+          course.audience === 'children' &&
+          activeEnrollments.some((enrollment) => enrollment.courseId === course.id)
+      ),
+    [activeEnrollments, courses]
+  );
   const enrolledCourseIds = new Set(activeEnrollments.map((e) => e.courseId));
 
-  const visibleLiveSessions = hasMonthlyUnlimited
-    ? liveSessions
-    : liveSessions.filter((s) => enrolledCourseIds.has(s.courseId));
+  useEffect(() => {
+    if (gameCourses.length === 0 && activeTab === 'games') {
+      setActiveTab('classes');
+    }
+  }, [activeTab, gameCourses.length]);
+
+  const visibleLiveSessions = liveSessions.filter((s) => enrolledCourseIds.has(s.courseId));
 
   const myEmails = emailNotifications.filter(
     (m) =>
@@ -144,13 +189,55 @@ export const StudentEnrollmentArea: React.FC<StudentEnrollmentAreaProps> = ({
       enrolledCourseIds.has(m.courseId)
   );
 
-  const visibleMaterials = hasMonthlyUnlimited
-    ? materials
-    : materials.filter((m) => enrolledCourseIds.has(m.courseId));
+  const visibleMaterials = materials.filter((m) => enrolledCourseIds.has(m.courseId));
 
-  const visibleTests = hasMonthlyUnlimited
-    ? tests
-    : tests.filter((t) => enrolledCourseIds.has(t.courseId));
+  const visibleTests = tests.filter((t) => enrolledCourseIds.has(t.courseId));
+
+  const refreshMakeups = useCallback(
+    () =>
+      fetch('/api/student/makeups')
+        .then(async (response) => {
+          if (!response.ok) {
+            const data = await response.json().catch(() => null);
+            throw new Error(data?.error || 'Unable to load make-up class requests.');
+          }
+          return response.json();
+        })
+        .then((data) => {
+          setAvailableMakeups(Array.isArray(data.available) ? data.available : []);
+          setMakeupRequests(Array.isArray(data.requests) ? data.requests : []);
+          setMakeupError('');
+        })
+        .catch((error: unknown) => {
+          setMakeupError(
+            error instanceof Error ? error.message : 'Unable to load make-up requests.'
+          );
+        }),
+    []
+  );
+
+  useEffect(() => {
+    void refreshMakeups();
+  }, [refreshMakeups]);
+
+  const requestMakeup = async (sessionId: string) => {
+    setRequestingMakeup(sessionId);
+    setMakeupError('');
+    try {
+      const response = await fetch('/api/student/makeups/request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data?.error || 'Unable to request a make-up class.');
+      await refreshMakeups();
+    } catch (error) {
+      setMakeupError(error instanceof Error ? error.message : 'Unable to request a make-up class.');
+    } finally {
+      setRequestingMakeup(null);
+    }
+  };
 
   const sharedImages = visibleMaterials.filter((m) => m.materialType === 'image');
   const sharedAudio = visibleMaterials.filter((m) => m.materialType === 'audio');
@@ -213,9 +300,11 @@ export const StudentEnrollmentArea: React.FC<StudentEnrollmentAreaProps> = ({
             Your Classes, Schedule Updates & Study Materials
           </h1>
           <p className="text-sm text-[#52525B]">
-            {hasMonthlyUnlimited
-              ? 'Whole-Month Unlimited Pass active — unrestricted access to all live Jitsi rooms, catch-up audio recordings, and PDFs.'
-              : 'Pay per session before class or upgrade to the discounted Monthly Pass for unlimited access.'}
+            {testAccessEnabled
+              ? 'Your tutor enabled temporary test access across current adult and children’s courses, including live classes. This account is not billed.'
+              : activeEnrollments.some((enrollment) => enrollment.planType === 'monthly_pass')
+                ? 'Your monthly pass covers only the selected course and expires after 30 days. Renew manually to continue.'
+                : 'Enroll in a course to access its classes and materials. Monthly passes are course-specific and require manual renewal.'}
           </p>
         </div>
 
@@ -238,7 +327,9 @@ export const StudentEnrollmentArea: React.FC<StudentEnrollmentAreaProps> = ({
           { id: 'classes', label: 'Live Jitsi & Schedule', icon: Video },
           { id: 'materials', label: 'Shared Images & PDFs', icon: ImageIcon },
           { id: 'audio', label: 'Catch-Up Audio & Voice', icon: Headphones },
-          { id: 'games', label: 'Kids Word Games', icon: Gamepad2 },
+          ...(gameCourses.length > 0
+            ? [{ id: 'games', label: 'Kids Word Games', icon: Gamepad2 }]
+            : []),
           { id: 'tests', label: 'Tests & Scores', icon: ClipboardCheck },
           { id: 'qa', label: 'Ask Tutor Q&A', icon: MessageSquare },
           { id: 'rate', label: 'Rate Tutor', icon: Star },
@@ -262,6 +353,62 @@ export const StudentEnrollmentArea: React.FC<StudentEnrollmentAreaProps> = ({
       </div>
 
       {/* Gate if no enrollments */}
+      {(activeEnrollments.some((enrollment) => enrollment.planType === 'monthly_pass') ||
+        availableMakeups.length > 0 ||
+        makeupRequests.length > 0 ||
+        makeupError) && (
+        <section className="bg-white border border-[#E5E3DC] rounded-2xl p-5 space-y-4">
+          <div>
+            <h2 className="font-display text-xl font-semibold text-[#18181B]">
+              Monthly make-up class
+            </h2>
+            <p className="text-sm text-[#52525B] mt-1">
+              Each paid monthly period includes one make-up for a tutor-recorded absence.
+              Tutor-cancelled classes are rescheduled separately.
+            </p>
+          </div>
+          {makeupError && <p role="alert" className="text-sm text-red-700">{makeupError}</p>}
+          {availableMakeups.map((item) => {
+            const sessionId = String(item.missed_session_id ?? '');
+            return (
+              <div
+                key={`${String(item.credit_id)}-${sessionId}`}
+                className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-t border-[#E5E3DC] pt-3"
+              >
+                <div>
+                  <p className="font-medium text-sm text-[#18181B]">
+                    {String(item.course_title)} · {String(item.missed_topic)}
+                  </p>
+                  <p className="text-xs text-[#71717A]">
+                    Missed class: {String(item.missed_date)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={requestingMakeup === sessionId}
+                  onClick={() => void requestMakeup(sessionId)}
+                  className="px-4 py-2 bg-[#0F6B4B] text-white text-xs font-semibold rounded-lg disabled:opacity-50"
+                >
+                  {requestingMakeup === sessionId ? 'Requesting…' : 'Request make-up'}
+                </button>
+              </div>
+            );
+          })}
+          {makeupRequests.map((item) => (
+            <div
+              key={String(item.credit_id)}
+              className="border-t border-[#E5E3DC] pt-3 text-sm text-[#3F3F46]"
+            >
+              <span className="font-medium">{String(item.course_title)}</span>
+              {' · '}
+              {item.makeup_status === 'scheduled'
+                ? `Make-up scheduled: ${String(item.makeup_topic)} (${String(item.makeup_date)})`
+                : 'Make-up request sent to your tutor.'}
+            </div>
+          ))}
+        </section>
+      )}
+
       {activeEnrollments.length === 0 && activeTab !== 'rate' ? (
         <div className="bg-white border border-[#E5E3DC] rounded-2xl p-10 text-center space-y-4">
           <h2 className="font-display text-2xl font-semibold text-[#18181B]">
@@ -337,20 +484,28 @@ export const StudentEnrollmentArea: React.FC<StudentEnrollmentAreaProps> = ({
                                 {sess.status === 'live_now'
                                   ? 'Live Now'
                                   : sess.status === 'completed'
-                                  ? 'Completed'
-                                  : 'Scheduled'}
+                                    ? 'Completed'
+                                    : sess.status === 'cancelled'
+                                      ? 'Cancelled'
+                                      : 'Scheduled'}
                               </span>
                             </div>
                             <div className="text-sm font-semibold text-[#18181B]">{sess.topic}</div>
                           </div>
 
-                          <button
-                            onClick={() => setEmbeddedJitsiUrl(sess.jitsiRoomUrl)}
-                            className="px-3.5 py-2 bg-[#0F6B4B] hover:bg-[#0B533A] text-white rounded-lg text-xs font-semibold shrink-0 flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <Video className="w-3.5 h-3.5" />
-                            <span>Join Jitsi</span>
-                          </button>
+                          {sess.status === 'cancelled' ? (
+                            <span className="text-xs font-medium text-[#B45309]">
+                              Tutor will reschedule this class
+                            </span>
+                          ) : (
+                            <button
+                              onClick={() => setEmbeddedJitsiUrl(sess.jitsiRoomUrl)}
+                              className="px-3.5 py-2 bg-[#0F6B4B] hover:bg-[#0B533A] text-white rounded-lg text-xs font-semibold shrink-0 flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Video className="w-3.5 h-3.5" />
+                              <span>Join Jitsi</span>
+                            </button>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -390,7 +545,7 @@ export const StudentEnrollmentArea: React.FC<StudentEnrollmentAreaProps> = ({
                 </div>
               </div>
 
-              {activeEnrollments.map((enr) => {
+              {displayEnrollments.map((enr) => {
                 const course = courses.find((c) => c.id === enr.courseId);
                 if (!course) return null;
                 const pct = Math.round((enr.completedModuleIds.length / course.modules.length) * 100);
@@ -408,19 +563,33 @@ export const StudentEnrollmentArea: React.FC<StudentEnrollmentAreaProps> = ({
                           <span>
                             {course.audience === 'adult' ? 'Adult Class (3 Hours)' : 'Children Session (1 Hour)'}
                           </span>
-                          <span>·</span>
-                          <span className="font-medium text-[#18181B]">
-                            {enr.planType === 'monthly_pass' ? 'Monthly Unlimited Pass' : 'Per-Session Pass'}
-                          </span>
-                          <span>·</span>
-                          <span className="font-mono text-[11px]">{enr.transactionRef}</span>
+                          {enr.isTestAccess && (
+                            <>
+                              <span>·</span>
+                              <span className="font-semibold text-amber-700">Test access · no payment</span>
+                            </>
+                          )}
+                          {!enr.isTestAccess && (
+                            <>
+                              <span>·</span>
+                              <span className="font-medium text-[#18181B]">
+                                {enr.planType === 'monthly_pass' ? 'Course Monthly Pass' : 'Per-Session Pass'}
+                              </span>
+                              <span>·</span>
+                              <span className="font-mono text-[11px]">{enr.transactionRef}</span>
+                            </>
+                          )}
                         </div>
                         <h2 className="font-display text-2xl font-semibold text-[#18181B]">
                           {course.title}
                         </h2>
                         <div className="text-xs text-[#52525B] flex items-center gap-2">
                           <Clock className="w-3.5 h-3.5 text-[#0F6B4B]" />
-                          <span>{enr.preferredSlot}</span>
+                          <span>
+                            {enr.planType === 'monthly_pass' && enr.expiresAt
+                              ? `Pass expires ${new Date(enr.expiresAt).toLocaleDateString()}`
+                              : enr.preferredSlot}
+                          </span>
                         </div>
                       </div>
 
@@ -603,20 +772,32 @@ export const StudentEnrollmentArea: React.FC<StudentEnrollmentAreaProps> = ({
                   >
                     <div className="flex items-center justify-between text-xs text-[#52525B]">
                       <span className="font-semibold text-[#0F6B4B]">{aud.languageName}</span>
-                      <span className="font-mono tabular-nums">{aud.durationLabel || '10:00 min'}</span>
+                      {aud.durationLabel && (
+                        <span className="font-mono tabular-nums">{aud.durationLabel}</span>
+                      )}
                     </div>
                     <h3 className="text-sm font-semibold text-[#18181B]">{aud.title}</h3>
                     <p className="text-xs text-[#52525B]">{aud.description}</p>
-                    <div className="p-3 rounded-xl bg-[#FAFAF8] border border-[#E5E3DC] flex items-center justify-between gap-4">
-                      <span className="text-xs italic text-[#3F3F46]">"{aud.mediaUrl}"</span>
-                      <button
-                        onClick={() => speakPhrase(aud.mediaUrl)}
-                        className="px-3.5 py-2 bg-[#0F6B4B] hover:bg-[#0B533A] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer"
-                      >
-                        <Volume2 className="w-3.5 h-3.5" />
-                        <span>Play Audio</span>
-                      </button>
-                    </div>
+                    {aud.mediaUrl.startsWith('/api/materials/') ? (
+                      <audio
+                        controls
+                        preload="metadata"
+                        src={aud.mediaUrl}
+                        className="w-full"
+                        aria-label={`Play ${aud.title}`}
+                      />
+                    ) : (
+                      <div className="p-3 rounded-xl bg-[#FAFAF8] border border-[#E5E3DC] flex items-center justify-between gap-4">
+                        <span className="text-xs italic text-[#3F3F46]">"{aud.mediaUrl}"</span>
+                        <button
+                          onClick={() => speakPhrase(aud.mediaUrl)}
+                          className="px-3.5 py-2 bg-[#0F6B4B] hover:bg-[#0B533A] text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer"
+                        >
+                          <Volume2 className="w-3.5 h-3.5" />
+                          <span>Play Audio</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -671,7 +852,9 @@ export const StudentEnrollmentArea: React.FC<StudentEnrollmentAreaProps> = ({
           )}
 
           {/* TAB 4: CHILDREN'S INTERACTIVE WORD GAMES */}
-          {activeTab === 'games' && <WordGame onSaveScore={onSaveWordGameScore} />}
+          {activeTab === 'games' && gameCourses.length > 0 && (
+            <WordGame courses={gameCourses} onSaveScore={onSaveWordGameScore} />
+          )}
 
           {/* TAB 5: TESTS & PROGRESS */}
           {activeTab === 'tests' && (

@@ -16,13 +16,15 @@ import secrets
 import threading
 import time
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.error import HTTPError, URLError
+from urllib.request import Request as URLRequest, urlopen
 
 import psycopg
 from dotenv import load_dotenv
@@ -36,6 +38,11 @@ DIST_DIR = ROOT_DIR / "dist"
 
 load_dotenv(DJANGO_DIR / ".env")
 load_dotenv(ROOT_DIR / ".env")
+
+MATERIALS_MEDIA_DIR = Path(
+    os.environ.get("LUGHA_PRIVATE_MEDIA_DIR", BACKEND_DIR / "private_media")
+).expanduser().resolve()
+UPLOAD_CHUNK_SIZE = 1024 * 1024
 
 DB_LOCK = threading.RLock()
 PASSWORD_HASH_ITERATIONS = 600_000
@@ -142,9 +149,9 @@ def session_signing_key() -> bytes:
     return key
 
 
-def create_session_token(uid: str) -> str:
+def create_session_token(uid: str, auth_version: int = 0) -> str:
     expires_at = int(time.time()) + SESSION_MAX_AGE_SECONDS
-    payload = f"{uid}.{expires_at}"
+    payload = f"{uid}.{auth_version}.{expires_at}"
     signature = hmac.new(
         session_signing_key(), payload.encode("utf-8"), hashlib.sha256
     ).digest()
@@ -152,15 +159,27 @@ def create_session_token(uid: str) -> str:
     return f"{payload}.{encoded_signature}"
 
 
-def session_uid_from_token(token: str) -> str | None:
+def session_claims_from_token(token: str) -> tuple[str, int] | None:
     parts = token.split(".")
-    if (
-        len(parts) != 3
-        or not re.fullmatch(r"[A-Za-z0-9_-]+", parts[0])
-        or not re.fullmatch(r"[A-Za-z0-9_-]+", parts[2])
+    if len(parts) == 3:
+        uid, expires_at_text, provided_signature = parts
+        auth_version = 0
+        payload = f"{uid}.{expires_at_text}"
+    elif len(parts) == 4:
+        uid, auth_version_text, expires_at_text, provided_signature = parts
+        try:
+            auth_version = int(auth_version_text)
+        except ValueError:
+            return None
+        if auth_version < 0:
+            return None
+        payload = f"{uid}.{auth_version_text}.{expires_at_text}"
+    else:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", uid) or not re.fullmatch(
+        r"[A-Za-z0-9_-]+", provided_signature
     ):
         return None
-    uid, expires_at_text, provided_signature = parts
     try:
         expires_at = int(expires_at_text)
     except ValueError:
@@ -170,13 +189,17 @@ def session_uid_from_token(token: str) -> str | None:
     if expires_at <= now or expires_at > now + SESSION_MAX_AGE_SECONDS:
         return None
 
-    payload = f"{uid}.{expires_at_text}"
     expected_signature = base64.urlsafe_b64encode(
         hmac.new(session_signing_key(), payload.encode("utf-8"), hashlib.sha256).digest()
     ).decode("ascii").rstrip("=")
     if not hmac.compare_digest(provided_signature, expected_signature):
         return None
-    return uid
+    return uid, auth_version
+
+
+def session_uid_from_token(token: str) -> str | None:
+    claims = session_claims_from_token(token)
+    return claims[0] if claims else None
 
 
 def auth_user_payload(row: dict) -> dict:
@@ -190,8 +213,46 @@ def auth_user_payload(row: dict) -> dict:
         "role": row["role"],
         "isAdmin": bool(row["is_admin"]),
         "isSuspended": not bool(row["is_active"]),
+        "hasTestAccess": bool(row.get("has_test_access", False)),
         "createdAt": str(created_at),
     }
+
+
+class PaystackRequestError(RuntimeError):
+    pass
+
+
+def paystack_request(endpoint: str, payload: dict | None = None) -> dict:
+    secret_key = os.environ.get("PAYSTACK_SECRET_KEY") or os.environ.get(
+        "LUGHA_PAYSTACK_SECRET_KEY"
+    )
+    if not secret_key:
+        raise PaystackRequestError("Paystack is not configured on the server.")
+
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = URLRequest(
+        f"https://api.paystack.co/{endpoint.lstrip('/')}",
+        data=data,
+        headers={
+            "Authorization": f"Bearer {secret_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST" if payload is not None else "GET",
+    )
+    try:
+        with urlopen(request, timeout=20) as response:
+            response_body = response.read()
+    except (HTTPError, URLError, TimeoutError) as error:
+        raise PaystackRequestError("Paystack could not be reached. Please try again.") from error
+
+    try:
+        response_json = json.loads(response_body)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise PaystackRequestError("Paystack returned an invalid response.") from error
+    if not isinstance(response_json, dict):
+        raise PaystackRequestError("Paystack returned an invalid response.")
+    return response_json
 
 
 def database_name() -> str:
@@ -226,7 +287,10 @@ def init_db() -> None:
                 "users",
                 "courses",
                 "enrollments",
+                "live_sessions",
                 "audio_submissions",
+                "shared_materials",
+                "word_game_scores",
                 "security_audit_logs",
             )
             missing_tables = [
@@ -245,10 +309,133 @@ def init_db() -> None:
 
             migrations = (
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT DEFAULT NULL",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS has_test_access BOOLEAN NOT NULL DEFAULT FALSE",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_session_version INTEGER NOT NULL DEFAULT 0",
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_single_test_access_account
+                ON users(has_test_access) WHERE has_test_access = TRUE
+                """,
                 "ALTER TABLE enrollments ADD COLUMN IF NOT EXISTS next_live_session TEXT DEFAULT 'Today at 18:00 EAT'",
                 "ALTER TABLE enrollments ADD COLUMN IF NOT EXISTS payment_verified_by_tutor BOOLEAN NOT NULL DEFAULT FALSE",
                 "ALTER TABLE enrollments ADD COLUMN IF NOT EXISTS tutor_confirmation_notes TEXT DEFAULT NULL",
+                "ALTER TABLE enrollments ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ",
+                "ALTER TABLE enrollments ADD COLUMN IF NOT EXISTS is_test_access BOOLEAN NOT NULL DEFAULT FALSE",
+                """
+                CREATE OR REPLACE VIEW daily_transaction_summary AS
+                SELECT
+                    DATE(enrolled_at AT TIME ZONE 'Africa/Nairobi') AS transaction_date,
+                    COUNT(*) AS total_transactions,
+                    COUNT(*) FILTER (WHERE payment_method = 'mpesa') AS mpesa_count,
+                    COUNT(*) FILTER (WHERE payment_method = 'visa') AS visa_count,
+                    COUNT(*) FILTER (WHERE plan_type = 'monthly_pass') AS monthly_pass_count,
+                    COUNT(*) FILTER (WHERE plan_type = 'per_session') AS per_session_count,
+                    COALESCE(
+                        SUM(amount_kes) FILTER (WHERE payment_status = 'completed'),
+                        0
+                    ) AS total_revenue_kes
+                FROM enrollments
+                WHERE is_test_access = FALSE
+                GROUP BY DATE(enrolled_at AT TIME ZONE 'Africa/Nairobi')
+                ORDER BY transaction_date DESC
+                """,
                 "ALTER TABLE audio_submissions ADD COLUMN IF NOT EXISTS tutor_audio_url TEXT DEFAULT NULL",
+                """
+                ALTER TABLE word_game_scores
+                ADD COLUMN IF NOT EXISTS course_id VARCHAR(64)
+                    REFERENCES courses(id) ON DELETE CASCADE
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS word_game_items (
+                    id VARCHAR(128) PRIMARY KEY,
+                    course_id VARCHAR(64) NOT NULL
+                        REFERENCES courses(id) ON DELETE CASCADE,
+                    target_word VARCHAR(120) NOT NULL,
+                    english_translation VARCHAR(120) NOT NULL,
+                    clue VARCHAR(240) NOT NULL DEFAULT '',
+                    lang_code VARCHAR(20) NOT NULL DEFAULT 'en-US',
+                    audio_material_id VARCHAR(128)
+                        REFERENCES shared_materials(id) ON DELETE SET NULL,
+                    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    UNIQUE(course_id, target_word)
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_word_game_items_course
+                ON word_game_items(course_id)
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_word_game_scores_course
+                ON word_game_scores(course_id, played_at DESC)
+                """,
+                """
+                UPDATE enrollments
+                SET expires_at = enrolled_at + INTERVAL '30 days'
+                WHERE plan_type = 'monthly_pass' AND payment_status = 'completed'
+                  AND expires_at IS NULL
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS api_payment_transactions (
+                    reference VARCHAR(120) PRIMARY KEY,
+                    student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    course_id VARCHAR(64) NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+                    plan_type VARCHAR(20) NOT NULL CHECK (plan_type IN ('per_session', 'monthly_pass')),
+                    amount_kes NUMERIC(10, 2) NOT NULL CHECK (amount_kes > 0),
+                    payment_method VARCHAR(20) NOT NULL CHECK (payment_method IN ('mpesa', 'visa')),
+                    status VARCHAR(30) NOT NULL DEFAULT 'initialized',
+                    provider_response JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    verified_at TIMESTAMPTZ
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_api_payments_student
+                ON api_payment_transactions(student_id, created_at DESC)
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS subscription_periods (
+                    id VARCHAR(128) PRIMARY KEY,
+                    enrollment_id VARCHAR(128) NOT NULL REFERENCES enrollments(id) ON DELETE CASCADE,
+                    payment_reference VARCHAR(120) NOT NULL UNIQUE
+                        REFERENCES api_payment_transactions(reference),
+                    starts_at TIMESTAMPTZ NOT NULL,
+                    ends_at TIMESTAMPTZ NOT NULL,
+                    makeup_status VARCHAR(20) NOT NULL DEFAULT 'available'
+                        CHECK (makeup_status IN ('available', 'requested', 'scheduled', 'used')),
+                    missed_session_id VARCHAR(128) REFERENCES live_sessions(id) ON DELETE SET NULL,
+                    makeup_session_id VARCHAR(128) REFERENCES live_sessions(id) ON DELETE SET NULL,
+                    requested_at TIMESTAMPTZ,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS class_attendance (
+                    id BIGSERIAL PRIMARY KEY,
+                    session_id VARCHAR(128) NOT NULL REFERENCES live_sessions(id) ON DELETE CASCADE,
+                    enrollment_id VARCHAR(128) NOT NULL REFERENCES enrollments(id) ON DELETE CASCADE,
+                    student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    attendance_status VARCHAR(20) NOT NULL
+                        CHECK (attendance_status IN ('present', 'absent')),
+                    subscription_period_id VARCHAR(128)
+                        REFERENCES subscription_periods(id) ON DELETE SET NULL,
+                    marked_by INTEGER NOT NULL REFERENCES users(id),
+                    marked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    UNIQUE(session_id, enrollment_id)
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_subscription_periods_enrollment
+                ON subscription_periods(enrollment_id, ends_at DESC)
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_class_attendance_student
+                ON class_attendance(student_id, marked_at DESC)
+                """,
+                "ALTER TABLE live_sessions DROP CONSTRAINT IF EXISTS live_sessions_status_check",
+                """
+                ALTER TABLE live_sessions ADD CONSTRAINT live_sessions_status_check
+                CHECK (status IN ('scheduled', 'live_now', 'completed', 'cancelled'))
+                """,
             )
             for statement in migrations:
                 conn.execute(statement)
@@ -329,6 +516,22 @@ def row_to_audio_submission(row: dict) -> dict:
     return d
 
 
+def _valid_shared_material_signature(extension: str, header: bytes) -> bool:
+    if extension == ".pdf":
+        return header.startswith(b"%PDF-")
+    if extension == ".mp3":
+        return header.startswith(b"ID3") or (
+            len(header) >= 2 and header[0] == 0xFF and header[1] & 0xE0 == 0xE0
+        )
+    if extension == ".wav":
+        return len(header) >= 12 and header.startswith(b"RIFF") and header[8:12] == b"WAVE"
+    if extension == ".ogg":
+        return header.startswith(b"OggS")
+    if extension == ".m4a":
+        return len(header) >= 8 and header[4:8] == b"ftyp"
+    return False
+
+
 def log_audit(
     conn: DatabaseConnection,
     user_email: str,
@@ -381,7 +584,7 @@ class LughaHandler(BaseHTTPRequestHandler):
         except (UnicodeDecodeError, json.JSONDecodeError):
             return {}
 
-    def _session_cookie(self, uid: str | None = None) -> str:
+    def _session_cookie(self, uid: str | None = None, auth_version: int = 0) -> str:
         if uid is None:
             cookie = (
                 f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; "
@@ -390,7 +593,8 @@ class LughaHandler(BaseHTTPRequestHandler):
         else:
             secure = "; Secure" if os.environ.get("NODE_ENV") == "production" else ""
             cookie = (
-                f"{SESSION_COOKIE_NAME}={create_session_token(uid)}; Path=/; HttpOnly; "
+                f"{SESSION_COOKIE_NAME}={create_session_token(uid, auth_version)}; "
+                "Path=/; HttpOnly; "
                 f"SameSite=Strict; Max-Age={SESSION_MAX_AGE_SECONDS}{secure}"
             )
         return cookie
@@ -406,22 +610,26 @@ class LughaHandler(BaseHTTPRequestHandler):
             self._authenticated_user_cache = None
             return None
         morsel = cookie.get(SESSION_COOKIE_NAME)
-        uid = session_uid_from_token(morsel.value) if morsel else None
-        if not uid:
+        claims = session_claims_from_token(morsel.value) if morsel else None
+        if not claims:
             self._authenticated_user_cache = None
             return None
+        uid, auth_version = claims
 
         with DB_LOCK:
             conn = get_conn()
             try:
                 user = conn.execute(
                     """
-                    SELECT id, uid, full_name, email, role, is_admin, is_active, created_at
+                    SELECT id, uid, full_name, email, role, is_admin, is_active,
+                           has_test_access, auth_session_version, created_at
                     FROM users
                     WHERE uid = %s AND is_active = TRUE
                     """,
                     (uid,),
                 ).fetchone()
+                if user and int(user["auth_session_version"]) != auth_version:
+                    user = None
             finally:
                 conn.close()
         self._authenticated_user_cache = user
@@ -466,9 +674,469 @@ class LughaHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _verify_paystack_payment(self, reference: str) -> None:
+        actor = self._authenticated_user()
+        if not actor:
+            self._send_json({"error": "Authentication required."}, status=401)
+            return
+        if actor["role"] != "student":
+            self._send_json({"error": "Student account required."}, status=403)
+            return
+
+        with DB_LOCK:
+            conn = get_conn()
+            try:
+                payment = conn.execute(
+                    """
+                    SELECT * FROM api_payment_transactions
+                    WHERE reference = %s AND student_id = %s
+                    """,
+                    (reference, actor["id"]),
+                ).fetchone()
+                if not payment:
+                    self._send_json({"error": "Payment reference not found."}, status=404)
+                    return
+                if payment["status"] == "success":
+                    enrollment = conn.execute(
+                        """
+                        SELECT e.* FROM enrollments e
+                        LEFT JOIN subscription_periods sp
+                          ON sp.enrollment_id = e.id
+                        WHERE e.transaction_ref = %s OR sp.payment_reference = %s
+                        ORDER BY e.updated_at DESC
+                        LIMIT 1
+                        """,
+                        (reference, reference),
+                    ).fetchone()
+                    if enrollment:
+                        self._send_json(
+                            {
+                                "status": "success",
+                                "reference": reference,
+                                "amount_kes": payment["amount_kes"],
+                                "payment_method": payment["payment_method"],
+                                "enrollment": row_to_enrollment(enrollment),
+                            }
+                        )
+                        return
+            finally:
+                conn.close()
+
+        try:
+            response_json = paystack_request(
+                f"transaction/verify/{quote(reference, safe='')}"
+            )
+        except PaystackRequestError as error:
+            self._send_json({"error": str(error)}, status=502)
+            return
+
+        verified = response_json.get("data")
+        if response_json.get("status") is not True or not isinstance(verified, dict):
+            self._send_json(
+                {"status": "pending", "error": "Paystack has not confirmed this payment."},
+                status=202,
+            )
+            return
+
+        provider_status = str(verified.get("status") or "").lower()
+        if provider_status != "success":
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    conn.execute(
+                        """
+                        UPDATE api_payment_transactions
+                        SET status = %s, provider_response = %s::jsonb
+                        WHERE reference = %s AND student_id = %s
+                        """,
+                        (
+                            provider_status or "pending",
+                            json.dumps(
+                                {
+                                    "status": provider_status or "pending",
+                                    "gateway_response": str(
+                                        verified.get("gateway_response") or ""
+                                    ),
+                                }
+                            ),
+                            reference,
+                            actor["id"],
+                        ),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._send_json(
+                {
+                    "status": "pending",
+                    "gateway_response": str(verified.get("gateway_response") or ""),
+                    "error": "Payment is not confirmed yet. Complete checkout and verify again.",
+                },
+                status=202,
+            )
+            return
+
+        with DB_LOCK:
+            conn = get_conn()
+            try:
+                payment = conn.execute(
+                    """
+                    SELECT * FROM api_payment_transactions
+                    WHERE reference = %s AND student_id = %s
+                    FOR UPDATE
+                    """,
+                    (reference, actor["id"]),
+                ).fetchone()
+                if not payment:
+                    self._send_json({"error": "Payment reference not found."}, status=404)
+                    return
+                if payment["status"] == "success":
+                    conn.commit()
+                    enrollment = conn.execute(
+                        """
+                        SELECT e.* FROM enrollments e
+                        LEFT JOIN subscription_periods sp ON sp.enrollment_id = e.id
+                        WHERE e.transaction_ref = %s OR sp.payment_reference = %s
+                        ORDER BY e.updated_at DESC LIMIT 1
+                        """,
+                        (reference, reference),
+                    ).fetchone()
+                    if not enrollment:
+                        self._send_json(
+                            {"error": "Verified payment has no matching enrollment."},
+                            status=500,
+                        )
+                        return
+                    self._send_json(
+                        {
+                            "status": "success",
+                            "reference": reference,
+                            "amount_kes": payment["amount_kes"],
+                            "payment_method": payment["payment_method"],
+                            "enrollment": row_to_enrollment(enrollment),
+                        }
+                    )
+                    return
+
+                expected_amount = int(
+                    (Decimal(payment["amount_kes"]) * 100).quantize(Decimal("1"))
+                )
+                try:
+                    verified_amount = int(verified.get("amount") or 0)
+                except (TypeError, ValueError):
+                    verified_amount = -1
+                if (
+                    str(verified.get("reference") or "") != reference
+                    or str(verified.get("currency") or "").upper() != "KES"
+                    or verified_amount != expected_amount
+                ):
+                    conn.execute(
+                        """
+                        UPDATE api_payment_transactions
+                        SET status = 'amount_mismatch', provider_response = %s::jsonb
+                        WHERE reference = %s
+                        """,
+                        (
+                            json.dumps({"status": "amount_mismatch"}),
+                            reference,
+                        ),
+                    )
+                    conn.commit()
+                    self._send_json(
+                        {"error": "Verified payment details do not match this checkout."},
+                        status=409,
+                    )
+                    return
+
+                channel = str(verified.get("channel") or "").lower()
+                expected_channel = "card" if payment["payment_method"] == "visa" else "mobile_money"
+                if channel != expected_channel:
+                    conn.execute(
+                        """
+                        UPDATE api_payment_transactions
+                        SET status = 'channel_mismatch', provider_response = %s::jsonb
+                        WHERE reference = %s
+                        """,
+                        (
+                            json.dumps({"status": "channel_mismatch"}),
+                            reference,
+                        ),
+                    )
+                    conn.commit()
+                    self._send_json(
+                        {"error": "The confirmed payment method does not match this checkout."},
+                        status=409,
+                    )
+                    return
+
+                course = conn.execute(
+                    "SELECT * FROM courses WHERE id = %s", (payment["course_id"],)
+                ).fetchone()
+                if not course:
+                    self._send_json({"error": "The selected course no longer exists."}, status=409)
+                    return
+
+                enrollment_id = ""
+                period_start = None
+                if payment["plan_type"] == "monthly_pass":
+                    conn.execute(
+                        "SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
+                        (int(actor["id"]), str(payment["course_id"])),
+                    )
+                    latest_period = conn.execute(
+                        """
+                        SELECT MAX(expires_at) AS latest_expiry FROM enrollments
+                        WHERE student_id = %s AND course_id = %s
+                          AND plan_type = 'monthly_pass' AND payment_status = 'completed'
+                          AND expires_at > NOW()
+                        """,
+                        (actor["id"], payment["course_id"]),
+                    ).fetchone()
+                    existing_expiry = latest_period["latest_expiry"]
+                    period_start = max(
+                        datetime.now(timezone.utc),
+                        existing_expiry
+                        if existing_expiry is not None
+                        else datetime.now(timezone.utc),
+                    )
+                    enrollment_id = f"enr_{uuid.uuid4()}"
+                    enrollment = conn.execute(
+                        """
+                        INSERT INTO enrollments (
+                            id, student_id, course_id, plan_type, amount_kes,
+                            payment_method, transaction_ref, payment_status,
+                            jitsi_room_url, is_ready_for_class, total_modules,
+                            expires_at
+                        )
+                        VALUES (%s, %s, %s, 'monthly_pass', %s, %s, %s,
+                                'completed', %s, TRUE, %s, %s)
+                        RETURNING *
+                        """,
+                        (
+                            enrollment_id,
+                            actor["id"],
+                            payment["course_id"],
+                            payment["amount_kes"],
+                            payment["payment_method"],
+                            reference,
+                            f"https://meet.jit.si/{course['jitsi_room_name']}",
+                            course.get("lessons_count", 4),
+                            period_start + timedelta(days=30),
+                        ),
+                    ).fetchone()
+                    enrollment_id = str(enrollment["id"])
+                else:
+                    enrollment_id = f"enr_{uuid.uuid4()}"
+                    enrollment = conn.execute(
+                        """
+                        INSERT INTO enrollments (
+                            id, student_id, course_id, plan_type, amount_kes,
+                            payment_method, transaction_ref, payment_status,
+                            jitsi_room_url, is_ready_for_class, total_modules
+                        )
+                        VALUES (%s, %s, %s, 'per_session', %s, %s, %s,
+                                'completed', %s, TRUE, %s)
+                        RETURNING *
+                        """,
+                        (
+                            enrollment_id,
+                            actor["id"],
+                            payment["course_id"],
+                            payment["amount_kes"],
+                            payment["payment_method"],
+                            reference,
+                            f"https://meet.jit.si/{course['jitsi_room_name']}",
+                            course.get("lessons_count", 4),
+                        ),
+                    ).fetchone()
+
+                if period_start is not None:
+                    conn.execute(
+                        """
+                        INSERT INTO subscription_periods (
+                            id, enrollment_id, payment_reference, starts_at, ends_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s)
+                        """,
+                        (
+                            f"period_{uuid.uuid4()}",
+                            enrollment_id,
+                            reference,
+                            period_start,
+                            enrollment["expires_at"],
+                        ),
+                    )
+
+                conn.execute(
+                    """
+                    UPDATE api_payment_transactions
+                    SET status = 'success', provider_response = %s::jsonb,
+                        verified_at = NOW()
+                    WHERE reference = %s
+                    """,
+                    (
+                        json.dumps(
+                            {
+                                "status": "success",
+                                "reference": reference,
+                                "amount": expected_amount,
+                                "currency": "KES",
+                                "channel": channel,
+                            }
+                        ),
+                        reference,
+                    ),
+                )
+                conn.commit()
+                self._send_json(
+                    {
+                        "status": "success",
+                        "reference": reference,
+                        "amount_kes": payment["amount_kes"],
+                        "payment_method": payment["payment_method"],
+                        "enrollment": row_to_enrollment(enrollment),
+                    }
+                )
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+
+        if path == "/api/tutor/word-games":
+            if not self._require_tutor():
+                return
+            course_id = str(parse_qs(parsed.query).get("course_id", [""])[0]).strip()
+            if not course_id:
+                self._send_json({"error": "course_id is required."}, status=400)
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT i.*, sm.media_url AS audio_url, sm.title AS audio_title
+                        FROM word_game_items i
+                        LEFT JOIN shared_materials sm
+                          ON sm.id = i.audio_material_id AND sm.material_type = 'audio'
+                        WHERE i.course_id = %s
+                        ORDER BY i.created_at DESC
+                        """,
+                        (course_id,),
+                    ).fetchall()
+                    self._send_json({"items": [dict(row) for row in rows]})
+                finally:
+                    conn.close()
+            return
+
+        if path == "/api/student/word-games":
+            actor = self._authenticated_user()
+            if not actor:
+                self._send_json({"error": "Authentication required."}, status=401)
+                return
+            if actor["role"] != "student":
+                self._send_json({"error": "Student account required."}, status=403)
+                return
+            course_id = str(parse_qs(parsed.query).get("course_id", [""])[0]).strip()
+            if not course_id:
+                self._send_json({"error": "course_id is required."}, status=400)
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    course_access = conn.execute(
+                        """
+                        SELECT c.id, c.language_name, c.title
+                        FROM courses c
+                        WHERE c.id = %s AND c.audience = 'children'
+                          AND EXISTS (
+                              SELECT 1 FROM enrollments e
+                              WHERE e.course_id = c.id AND e.student_id = %s
+                                AND e.payment_status = 'completed'
+                                AND (
+                                    e.plan_type <> 'monthly_pass'
+                                    OR e.expires_at > NOW()
+                                )
+                          )
+                        """,
+                        (course_id, actor["id"]),
+                    ).fetchone()
+                    if not course_access:
+                        self._send_json(
+                            {
+                                "error": (
+                                    "An active enrollment in this children’s course is required."
+                                )
+                            },
+                            status=403,
+                        )
+                        return
+                    rows = conn.execute(
+                        """
+                        SELECT i.id, i.course_id, i.target_word, i.english_translation,
+                               i.clue, i.lang_code, sm.media_url AS audio_url
+                        FROM word_game_items i
+                        LEFT JOIN shared_materials sm
+                          ON sm.id = i.audio_material_id AND sm.material_type = 'audio'
+                        WHERE i.course_id = %s
+                        ORDER BY i.created_at ASC, i.id ASC
+                        """,
+                        (course_id,),
+                    ).fetchall()
+                    self._send_json(
+                        {
+                            "course": dict(course_access),
+                            "items": [dict(row) for row in rows],
+                        }
+                    )
+                finally:
+                    conn.close()
+            return
+
+        if path == "/api/materials":
+            actor = self._authenticated_user()
+            if not actor:
+                self._send_json({"error": "Authentication required."}, status=401)
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    if actor["role"] == "tutor" and actor["is_admin"]:
+                        materials = conn.execute(
+                            "SELECT * FROM shared_materials ORDER BY created_at DESC"
+                        ).fetchall()
+                    else:
+                        materials = conn.execute(
+                            """
+                            SELECT DISTINCT sm.*
+                            FROM shared_materials sm
+                            WHERE EXISTS (
+                                   SELECT 1 FROM enrollments e
+                                   WHERE e.course_id = sm.course_id
+                                     AND e.student_id = %s
+                                     AND e.payment_status = 'completed'
+                                     AND (
+                                         e.plan_type <> 'monthly_pass'
+                                         OR e.expires_at > NOW()
+                                     )
+                               )
+                            ORDER BY sm.created_at DESC
+                            """,
+                            (actor["id"],),
+                        ).fetchall()
+                    self._send_json({"materials": [dict(row) for row in materials]})
+                finally:
+                    conn.close()
+            return
+
+        material_file = re.fullmatch(r"/api/materials/([A-Za-z0-9_-]+)/file", path)
+        if material_file:
+            self._serve_shared_material_file(material_file.group(1))
+            return
 
         if path == "/api/auth/session":
             actor = self._authenticated_user()
@@ -476,6 +1144,227 @@ class LughaHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Authentication required."}, status=401)
                 return
             self._send_json({"user": auth_user_payload(actor)})
+            return
+
+        if path == "/api/me/state":
+            actor = self._authenticated_user()
+            if not actor:
+                self._send_json({"error": "Authentication required."}, status=401)
+                return
+            if actor["role"] != "student":
+                self._send_json({"error": "Student account required."}, status=403)
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    enr_rows = conn.execute(
+                        """
+                        SELECT e.*, c.title AS course_title, c.language_name,
+                               c.audience, c.jitsi_room_name,
+                               u.uid AS student_uid, u.full_name AS student_name,
+                               u.email AS student_email
+                        FROM enrollments e
+                        JOIN courses c ON c.id = e.course_id
+                        JOIN users u ON u.id = e.student_id
+                        WHERE e.student_id = %s AND e.payment_status = 'completed'
+                          AND (
+                              e.plan_type <> 'monthly_pass'
+                              OR e.expires_at > NOW()
+                          )
+                        ORDER BY e.enrolled_at DESC
+                        """,
+                        (actor["id"],),
+                    ).fetchall()
+                    submissions = conn.execute(
+                        """
+                        SELECT * FROM audio_submissions
+                        WHERE student_id = %s ORDER BY submitted_at DESC
+                        """,
+                        (actor["id"],),
+                    ).fetchall()
+                    sessions = conn.execute(
+                        """
+                        SELECT DISTINCT ls.*, c.language_name, c.audience
+                        FROM live_sessions ls
+                        JOIN courses c ON c.id = ls.course_id
+                        WHERE EXISTS (
+                            SELECT 1 FROM enrollments e
+                            WHERE e.student_id = %s AND e.course_id = ls.course_id
+                              AND e.payment_status = 'completed'
+                              AND (
+                                  e.plan_type <> 'monthly_pass'
+                                  OR e.expires_at > NOW()
+                              )
+                        )
+                        ORDER BY ls.session_date DESC, ls.updated_at DESC
+                        """,
+                        (actor["id"],),
+                    ).fetchall()
+                    self._send_json(
+                        {
+                            "enrollments": [row_to_enrollment(row) for row in enr_rows],
+                            "submissions": [
+                                row_to_audio_submission(row) for row in submissions
+                            ],
+                            "live_sessions": [dict(row) for row in sessions],
+                        }
+                    )
+                finally:
+                    conn.close()
+            return
+
+        if path == "/api/student/makeups":
+            actor = self._authenticated_user()
+            if not actor:
+                self._send_json({"error": "Authentication required."}, status=401)
+                return
+            if actor["role"] != "student":
+                self._send_json({"error": "Student account required."}, status=403)
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    available = conn.execute(
+                        """
+                        SELECT sp.id AS credit_id, sp.ends_at, s.id AS missed_session_id,
+                               s.topic AS missed_topic, s.session_date AS missed_date,
+                               c.id AS course_id, c.title AS course_title
+                        FROM subscription_periods sp
+                        JOIN enrollments e ON e.id = sp.enrollment_id
+                        JOIN class_attendance a
+                          ON a.subscription_period_id = sp.id
+                         AND a.attendance_status = 'absent'
+                        JOIN live_sessions s ON s.id = a.session_id
+                        JOIN courses c ON c.id = e.course_id
+                        WHERE e.student_id = %s AND sp.makeup_status = 'available'
+                          AND sp.ends_at > NOW()
+                        ORDER BY sp.ends_at, s.session_date
+                        """,
+                        (actor["id"],),
+                    ).fetchall()
+                    requests = conn.execute(
+                        """
+                        SELECT sp.id AS credit_id, sp.makeup_status, sp.ends_at,
+                               missed.id AS missed_session_id,
+                               missed.topic AS missed_topic,
+                               missed.session_date AS missed_date,
+                               makeup.id AS makeup_session_id,
+                               makeup.topic AS makeup_topic,
+                               makeup.session_date AS makeup_date,
+                               c.id AS course_id, c.title AS course_title
+                        FROM subscription_periods sp
+                        JOIN enrollments e ON e.id = sp.enrollment_id
+                        JOIN courses c ON c.id = e.course_id
+                        LEFT JOIN live_sessions missed ON missed.id = sp.missed_session_id
+                        LEFT JOIN live_sessions makeup ON makeup.id = sp.makeup_session_id
+                        WHERE e.student_id = %s
+                          AND sp.makeup_status IN ('requested', 'scheduled')
+                        ORDER BY sp.updated_at DESC
+                        """,
+                        (actor["id"],),
+                    ).fetchall()
+                    self._send_json(
+                        {
+                            "available": [dict(row) for row in available],
+                            "requests": [dict(row) for row in requests],
+                        }
+                    )
+                finally:
+                    conn.close()
+            return
+
+        if path == "/api/tutor/makeups":
+            if not self._require_tutor():
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT sp.id AS credit_id, sp.makeup_status, sp.ends_at,
+                               missed.id AS missed_session_id,
+                               missed.topic AS missed_topic,
+                               missed.session_date AS missed_date,
+                               makeup.id AS makeup_session_id,
+                               makeup.topic AS makeup_topic,
+                               makeup.session_date AS makeup_date,
+                               c.id AS course_id, c.title AS course_title,
+                               u.full_name AS student_name, u.email AS student_email
+                        FROM subscription_periods sp
+                        JOIN enrollments e ON e.id = sp.enrollment_id
+                        JOIN users u ON u.id = e.student_id
+                        JOIN courses c ON c.id = e.course_id
+                        LEFT JOIN live_sessions missed ON missed.id = sp.missed_session_id
+                        LEFT JOIN live_sessions makeup ON makeup.id = sp.makeup_session_id
+                        WHERE sp.makeup_status IN ('requested', 'scheduled')
+                        ORDER BY sp.updated_at DESC
+                        """
+                    ).fetchall()
+                    self._send_json({"requests": [dict(row) for row in rows]})
+                finally:
+                    conn.close()
+            return
+
+        if path == "/api/tutor/attendance":
+            if not self._require_tutor():
+                return
+            session_id = str(parse_qs(parsed.query).get("session_id", [""])[0]).strip()
+            if not session_id:
+                self._send_json({"error": "session_id is required."}, status=400)
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    session = conn.execute(
+                        "SELECT * FROM live_sessions WHERE id = %s", (session_id,)
+                    ).fetchone()
+                    if not session:
+                        self._send_json({"error": "Live session not found."}, status=404)
+                        return
+                    rows = conn.execute(
+                        """
+                        SELECT DISTINCT ON (e.student_id)
+                               e.id AS enrollment_id, e.student_id,
+                               e.is_test_access,
+                               u.uid AS student_uid, u.full_name AS student_name,
+                               u.email AS student_email, e.course_id,
+                               COALESCE(a.attendance_status, 'unmarked') AS attendance_status
+                        FROM enrollments e
+                        JOIN users u ON u.id = e.student_id
+                        LEFT JOIN class_attendance a
+                          ON a.session_id = %s
+                         AND a.enrollment_id = e.id
+                        WHERE e.course_id = %s AND e.payment_status = 'completed'
+                          AND (
+                              e.plan_type <> 'monthly_pass'
+                              OR EXISTS (
+                                  SELECT 1 FROM subscription_periods sp
+                                  WHERE sp.enrollment_id = e.id
+                                    AND %s >=
+                                        (sp.starts_at AT TIME ZONE 'Africa/Nairobi')::date
+                                    AND %s <
+                                        (sp.ends_at AT TIME ZONE 'Africa/Nairobi')::date
+                              )
+                          )
+                        ORDER BY e.student_id,
+                                 (e.plan_type = 'monthly_pass') DESC,
+                                 e.enrolled_at DESC
+                        """,
+                        (
+                            session_id,
+                            session["course_id"],
+                            session["session_date"],
+                            session["session_date"],
+                        ),
+                    ).fetchall()
+                    self._send_json(
+                        {
+                            "session": dict(session),
+                            "students": [dict(row) for row in rows],
+                        }
+                    )
+                finally:
+                    conn.close()
             return
 
         if path == "/api/health":
@@ -592,6 +1481,7 @@ class LughaHandler(BaseHTTPRequestHandler):
                                 "enrollment_id": enr["id"],
                                 "student": s_dict,
                                 "course": c_dict,
+                                "is_test_access": bool(enr.get("is_test_access", False)),
                                 "is_ready": enr["is_ready_for_class"],
                                 "enrolled_at": enr["enrolled_at"],
                                 "payment_method": enr["payment_method"],
@@ -682,7 +1572,14 @@ class LughaHandler(BaseHTTPRequestHandler):
                     word_game_scores = [
                         dict(r)
                         for r in conn.execute(
-                            "SELECT * FROM word_game_scores ORDER BY played_at DESC"
+                            """
+                            SELECT score.*, u.uid AS student_uid,
+                                   u.full_name AS student_name, c.title AS course_title
+                            FROM word_game_scores score
+                            JOIN users u ON u.id = score.student_id
+                            LEFT JOIN courses c ON c.id = score.course_id
+                            ORDER BY score.played_at DESC
+                            """
                         )
                     ]
                     users = [
@@ -766,9 +1663,288 @@ class LughaHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _serve_shared_material_file(self, material_id: str) -> None:
+        actor = self._authenticated_user()
+        if not actor:
+            self._send_json({"error": "Authentication required."}, status=401)
+            return
+
+        with DB_LOCK:
+            conn = get_conn()
+            try:
+                material = conn.execute(
+                    """
+                    SELECT id, course_id, material_type, file_name
+                    FROM shared_materials WHERE id = %s
+                    """,
+                    (material_id,),
+                ).fetchone()
+                if not material:
+                    self._send_json({"error": "Material not found."}, status=404)
+                    return
+
+                is_tutor = actor["role"] == "tutor" and actor["is_admin"]
+                if not is_tutor:
+                    enrollment = conn.execute(
+                        """
+                        SELECT 1 FROM enrollments
+                        WHERE (
+                            student_id = %s AND course_id = %s
+                            AND payment_status = 'completed'
+                            AND (
+                                plan_type <> 'monthly_pass'
+                                OR expires_at > NOW()
+                            )
+                        )
+                        """,
+                        (actor["id"], material["course_id"]),
+                    ).fetchone()
+                    if not enrollment:
+                        self._send_json(
+                            {"error": "Completed enrollment required."}, status=403
+                        )
+                        return
+            finally:
+                conn.close()
+
+        filename = Path(str(material["file_name"])).name
+        extension = Path(filename).suffix.lower()
+        content_types = {
+            ".pdf": "application/pdf",
+            ".mp3": "audio/mpeg",
+            ".wav": "audio/wav",
+            ".ogg": "audio/ogg",
+            ".m4a": "audio/mp4",
+        }
+        content_type = content_types.get(extension)
+        if not content_type:
+            self._send_json({"error": "Media file not found."}, status=404)
+            return
+
+        file_path = (MATERIALS_MEDIA_DIR / f"{material_id}{extension}").resolve()
+        if not file_path.is_file() or MATERIALS_MEDIA_DIR not in file_path.parents:
+            self._send_json({"error": "Media file not found."}, status=404)
+            return
+
+        file_size = file_path.stat().st_size
+        start = 0
+        end = file_size - 1
+        status = 200
+        range_header = self.headers.get("Range", "").strip()
+        if range_header:
+            range_match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header)
+            if not range_match or file_size == 0:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{file_size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            start_text, end_text = range_match.groups()
+            if not start_text:
+                suffix_length = int(end_text or "0")
+                start = max(0, file_size - suffix_length)
+            else:
+                start = int(start_text)
+                end = int(end_text) if end_text else file_size - 1
+            end = min(end, file_size - 1)
+            if start >= file_size or start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{file_size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status = 206
+
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header(
+            "Content-Disposition",
+            f'inline; filename="resource{extension}"; filename*=UTF-8\'\'{quote(filename, safe="")}',
+        )
+        self.send_header("Cache-Control", "private, no-store, max-age=0")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+        self.end_headers()
+
+        with file_path.open("rb") as media_file:
+            media_file.seek(start)
+            remaining = length
+            while remaining:
+                chunk = media_file.read(min(UPLOAD_CHUNK_SIZE, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
+    def _upload_shared_material(self, parsed_path) -> None:
+        if not self._origin_is_same():
+            self.close_connection = True
+            self._send_json({"error": "Cross-origin request rejected."}, status=403)
+            return
+        if not self._require_tutor():
+            self.close_connection = True
+            return
+
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            self.close_connection = True
+            self._send_json(
+                {"error": "A known upload length is required; please retry the upload."},
+                status=411,
+            )
+            return
+
+        try:
+            content_length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            content_length = 0
+        if content_length <= 0:
+            self.close_connection = True
+            self._send_json({"error": "The selected file is empty."}, status=400)
+            return
+
+        try:
+            params = parse_qs(
+                parsed_path.query, keep_blank_values=True, max_num_fields=12
+            )
+        except ValueError:
+            self.close_connection = True
+            self._send_json({"error": "Invalid upload metadata."}, status=400)
+            return
+
+        def param(name: str) -> str:
+            return params.get(name, [""])[0].strip()
+
+        course_id = param("course_id")
+        material_type = param("material_type").lower()
+        title = param("title")
+        description = param("description")
+        filename = Path(unquote(param("file_name")).replace("\\", "/")).name
+        extension = Path(filename).suffix.lower()
+        allowed_extensions = {
+            "audio": {".mp3", ".wav", ".ogg", ".m4a"},
+            "pdf": {".pdf"},
+        }
+        if (
+            material_type not in allowed_extensions
+            or extension not in allowed_extensions.get(material_type, set())
+            or not course_id
+            or len(course_id) > 64
+            or not title
+            or len(title) > 200
+            or len(description) > 5000
+            or not filename
+            or len(filename) > 255
+        ):
+            self.close_connection = True
+            self._send_json(
+                {"error": "Provide a valid audio or PDF file, course, and title."},
+                status=400,
+            )
+            return
+
+        with DB_LOCK:
+            conn = get_conn()
+            try:
+                course = conn.execute(
+                    "SELECT id FROM courses WHERE id = %s", (course_id,)
+                ).fetchone()
+            finally:
+                conn.close()
+        if not course:
+            self.close_connection = True
+            self._send_json({"error": "Course not found."}, status=404)
+            return
+
+        material_id = f"mat_upload_{uuid.uuid4().hex}"
+        temp_path = MATERIALS_MEDIA_DIR / f".{material_id}.tmp"
+        file_path = MATERIALS_MEDIA_DIR / f"{material_id}{extension}"
+        try:
+            MATERIALS_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+            remaining = content_length
+            first_bytes = b""
+            with temp_path.open("xb") as media_file:
+                while remaining:
+                    chunk = self.rfile.read(min(UPLOAD_CHUNK_SIZE, remaining))
+                    if not chunk:
+                        raise OSError("Upload ended before all file bytes were received.")
+                    if not first_bytes:
+                        first_bytes = chunk[:16]
+                    media_file.write(chunk)
+                    remaining -= len(chunk)
+            if not _valid_shared_material_signature(extension, first_bytes):
+                temp_path.unlink(missing_ok=True)
+                self._send_json(
+                    {
+                        "error": "The file contents do not match the selected audio or PDF type."
+                    },
+                    status=400,
+                )
+                return
+            temp_path.replace(file_path)
+        except OSError as error:
+            temp_path.unlink(missing_ok=True)
+            print(f"Unable to store uploaded material: {error}")
+            self._send_json(
+                {"error": "Unable to store the uploaded file. Check server storage."},
+                status=500,
+            )
+            return
+
+        media_url = f"/api/materials/{material_id}/file"
+        try:
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    row = conn.execute(
+                        """
+                        INSERT INTO shared_materials (
+                            id, course_id, material_type, title, description,
+                            file_name, media_url, duration_label, uploaded_by, created_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, NULL, %s, NOW())
+                        RETURNING *
+                        """,
+                        (
+                            material_id,
+                            course_id,
+                            material_type,
+                            title,
+                            description,
+                            filename,
+                            media_url,
+                            self._actor_user_id(),
+                        ),
+                    ).fetchone()
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+                finally:
+                    conn.close()
+        except psycopg.Error as error:
+            file_path.unlink(missing_ok=True)
+            print(f"Unable to save uploaded material metadata: {error}")
+            self._send_json(
+                {
+                    "error": "The file was received, but its resource record could not be saved."
+                },
+                status=500,
+            )
+            return
+
+        self._send_json({"success": True, "material": dict(row)}, status=201)
+
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+        if path == "/api/tutor/materials/upload":
+            self._upload_shared_material(parsed)
+            return
+
         body = self._read_json()
 
         if not self._origin_is_same():
@@ -787,6 +1963,711 @@ class LughaHandler(BaseHTTPRequestHandler):
                 {"error": "Unverified legacy payment endpoints are disabled."},
                 status=HTTPStatus.GONE,
             )
+            return
+
+        if path == "/api/paystack/verify":
+            reference = str(body.get("reference") or "").strip()
+            if not reference or len(reference) > 120:
+                self._send_json({"error": "A valid payment reference is required."}, status=400)
+                return
+            self._verify_paystack_payment(reference)
+            return
+
+        if path == "/api/paystack/initialize":
+            actor = self._authenticated_user()
+            if not actor:
+                self._send_json({"error": "Authentication required."}, status=401)
+                return
+            if actor["role"] != "student":
+                self._send_json({"error": "Student account required."}, status=403)
+                return
+
+            course_id = str(body.get("courseId") or "").strip()
+            plan_type = str(body.get("planType") or "").strip()
+            payment_method = str(body.get("paymentMethod") or "").strip()
+            if (
+                not course_id
+                or plan_type not in {"per_session", "monthly_pass"}
+                or payment_method not in {"mpesa", "visa"}
+            ):
+                self._send_json(
+                    {"error": "Choose a valid course, plan, and payment method."},
+                    status=400,
+                )
+                return
+
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    course = conn.execute(
+                        """
+                        SELECT id, per_session_price_kes, monthly_pass_price_kes
+                        FROM courses WHERE id = %s
+                        """,
+                        (course_id,),
+                    ).fetchone()
+                finally:
+                    conn.close()
+            if not course:
+                self._send_json({"error": "Course not found."}, status=404)
+                return
+
+            amount = Decimal(
+                course[
+                    "monthly_pass_price_kes"
+                    if plan_type == "monthly_pass"
+                    else "per_session_price_kes"
+                ]
+            ).quantize(Decimal("0.01"))
+            if amount <= 0:
+                self._send_json(
+                    {"error": "This course does not have a payable price configured."},
+                    status=400,
+                )
+                return
+
+            reference = f"lugha-{uuid.uuid4().hex}"
+            init_payload = {
+                "email": actor["email"],
+                "amount": str(int((amount * 100).quantize(Decimal("1")))),
+                "currency": "KES",
+                "reference": reference,
+                "channels": ["card"] if payment_method == "visa" else ["mobile_money"],
+            }
+            callback_url = os.environ.get("PAYSTACK_CALLBACK_URL", "").strip()
+            if callback_url:
+                init_payload["callback_url"] = callback_url
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO api_payment_transactions (
+                            reference, student_id, course_id, plan_type,
+                            amount_kes, payment_method
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            reference,
+                            actor["id"],
+                            course_id,
+                            plan_type,
+                            amount,
+                            payment_method,
+                        ),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            try:
+                response_json = paystack_request("transaction/initialize", init_payload)
+            except PaystackRequestError as error:
+                with DB_LOCK:
+                    conn = get_conn()
+                    try:
+                        conn.execute(
+                            """
+                            UPDATE api_payment_transactions
+                            SET status = 'initialization_failed'
+                            WHERE reference = %s
+                            """,
+                            (reference,),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                self._send_json({"error": str(error)}, status=502)
+                return
+
+            payment_data = response_json.get("data")
+            if (
+                response_json.get("status") is not True
+                or not isinstance(payment_data, dict)
+                or not payment_data.get("authorization_url")
+                or payment_data.get("reference") != reference
+            ):
+                with DB_LOCK:
+                    conn = get_conn()
+                    try:
+                        conn.execute(
+                            """
+                            UPDATE api_payment_transactions
+                            SET status = 'initialization_failed',
+                                provider_response = %s::jsonb
+                            WHERE reference = %s
+                            """,
+                            (
+                                json.dumps({"status": "initialization_failed"}),
+                                reference,
+                            ),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                self._send_json(
+                    {"error": "Paystack could not initialize this checkout."},
+                    status=502,
+                )
+                return
+
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    conn.execute(
+                        """
+                        UPDATE api_payment_transactions
+                        SET status = 'initialized',
+                            provider_response = %s::jsonb
+                        WHERE reference = %s
+                        """,
+                        (
+                            json.dumps({"status": "initialized"}),
+                            reference,
+                        ),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._send_json(
+                {
+                    "authorization_url": str(payment_data["authorization_url"]),
+                    "reference": reference,
+                },
+                status=201,
+            )
+            return
+
+        if path == "/api/tutor/word-games":
+            if not self._require_tutor():
+                return
+            course_id = str(body.get("course_id") or "").strip()
+            target_word = str(body.get("target_word") or "").strip()
+            english_translation = str(body.get("english_translation") or "").strip()
+            clue = str(body.get("clue") or "").strip()
+            lang_code = str(body.get("lang_code") or "").strip()
+            audio_material_id = str(body.get("audio_material_id") or "").strip() or None
+            if (
+                not course_id
+                or len(course_id) > 64
+                or not target_word
+                or len(target_word) > 120
+                or not english_translation
+                or len(english_translation) > 120
+                or len(clue) > 240
+                or not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}", lang_code)
+                or len(lang_code) > 20
+            ):
+                self._send_json(
+                    {
+                        "error": (
+                            "Provide a target word, English meaning, valid language code, "
+                            "and a clue under 240 characters."
+                        )
+                    },
+                    status=400,
+                )
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    course = conn.execute(
+                        "SELECT id, audience FROM courses WHERE id = %s",
+                        (course_id,),
+                    ).fetchone()
+                    if not course or course["audience"] != "children":
+                        self._send_json(
+                            {"error": "Choose an existing children’s course."}, status=400
+                        )
+                        return
+                    item_count = conn.execute(
+                        "SELECT COUNT(*) AS item_count FROM word_game_items WHERE course_id = %s",
+                        (course_id,),
+                    ).fetchone()["item_count"]
+                    if item_count >= 30:
+                        self._send_json(
+                            {
+                                "error": (
+                                    "This course already has 30 game words. Remove a word before adding another."
+                                )
+                            },
+                            status=409,
+                        )
+                        return
+                    if audio_material_id:
+                        audio_material = conn.execute(
+                            """
+                            SELECT id FROM shared_materials
+                            WHERE id = %s AND course_id = %s AND material_type = 'audio'
+                            """,
+                            (audio_material_id, course_id),
+                        ).fetchone()
+                        if not audio_material:
+                            self._send_json(
+                                {
+                                    "error": (
+                                        "Choose an audio recording uploaded for this course."
+                                    )
+                                },
+                                status=400,
+                            )
+                            return
+                    item_id = f"word_{uuid.uuid4().hex}"
+                    try:
+                        conn.execute(
+                            """
+                            INSERT INTO word_game_items (
+                                id, course_id, target_word, english_translation,
+                                clue, lang_code, audio_material_id, created_by
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            (
+                                item_id,
+                                course_id,
+                                target_word,
+                                english_translation,
+                                clue,
+                                lang_code,
+                                audio_material_id,
+                                self._actor_user_id(),
+                            ),
+                        )
+                    except psycopg.errors.UniqueViolation:
+                        conn.rollback()
+                        self._send_json(
+                            {"error": "That target word already exists in this course."},
+                            status=409,
+                        )
+                        return
+                    item = conn.execute(
+                        """
+                        SELECT i.*, sm.media_url AS audio_url, sm.title AS audio_title
+                        FROM word_game_items i
+                        LEFT JOIN shared_materials sm
+                          ON sm.id = i.audio_material_id AND sm.material_type = 'audio'
+                        WHERE i.id = %s
+                        """,
+                        (item_id,),
+                    ).fetchone()
+                    conn.commit()
+                    self._send_json({"success": True, "item": dict(item)}, status=201)
+                finally:
+                    conn.close()
+            return
+
+        if path == "/api/tutor/word-games/delete":
+            if not self._require_tutor():
+                return
+            item_id = str(body.get("item_id") or "").strip()
+            if not item_id:
+                self._send_json({"error": "item_id is required."}, status=400)
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    deleted = conn.execute(
+                        "DELETE FROM word_game_items WHERE id = %s RETURNING id",
+                        (item_id,),
+                    ).fetchone()
+                    if not deleted:
+                        self._send_json({"error": "Game word not found."}, status=404)
+                        return
+                    conn.commit()
+                    self._send_json({"success": True})
+                finally:
+                    conn.close()
+            return
+
+        if path == "/api/student/word-games/score":
+            actor = self._authenticated_user()
+            if not actor:
+                self._send_json({"error": "Authentication required."}, status=401)
+                return
+            if actor["role"] != "student":
+                self._send_json({"error": "Student account required."}, status=403)
+                return
+            course_id = str(body.get("course_id") or "").strip()
+            score = body.get("score")
+            pairs_matched = body.get("pairs_matched")
+            if (
+                not course_id
+                or type(score) is not int
+                or type(pairs_matched) is not int
+                or not 1 <= pairs_matched <= 30
+                or score != pairs_matched * 25
+            ):
+                self._send_json({"error": "A valid completed game score is required."}, status=400)
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    course = conn.execute(
+                        """
+                        SELECT c.id, c.language_name, c.title
+                        FROM courses c
+                        WHERE c.id = %s AND c.audience = 'children'
+                          AND EXISTS (
+                              SELECT 1 FROM enrollments e
+                              WHERE e.course_id = c.id AND e.student_id = %s
+                                AND e.payment_status = 'completed'
+                                AND (
+                                    e.plan_type <> 'monthly_pass'
+                                    OR e.expires_at > NOW()
+                                )
+                          )
+                        """,
+                        (course_id, actor["id"]),
+                    ).fetchone()
+                    if not course:
+                        self._send_json(
+                            {
+                                "error": (
+                                    "An active enrollment in this children’s course is required."
+                                )
+                            },
+                            status=403,
+                        )
+                        return
+                    row = conn.execute(
+                        """
+                        INSERT INTO word_game_scores (
+                            id, student_id, course_id, language_name,
+                            score, pairs_matched, played_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, NOW())
+                        RETURNING *
+                        """,
+                        (
+                            f"wg_{uuid.uuid4().hex}",
+                            actor["id"],
+                            course_id,
+                            course["language_name"],
+                            score,
+                            pairs_matched,
+                        ),
+                    ).fetchone()
+                    conn.commit()
+                    self._send_json(
+                        {
+                            "success": True,
+                            "score": {
+                                **dict(row),
+                                "student_uid": actor["uid"],
+                                "student_name": actor["full_name"],
+                                "course_title": course["title"],
+                            },
+                        },
+                        status=201,
+                    )
+                finally:
+                    conn.close()
+            return
+
+        if path == "/api/student/makeups/request":
+            actor = self._authenticated_user()
+            if not actor:
+                self._send_json({"error": "Authentication required."}, status=401)
+                return
+            if actor["role"] != "student":
+                self._send_json({"error": "Student account required."}, status=403)
+                return
+            session_id = str(body.get("session_id") or "").strip()
+            if not session_id:
+                self._send_json({"error": "session_id is required."}, status=400)
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    credit = conn.execute(
+                        """
+                        SELECT sp.id
+                        FROM subscription_periods sp
+                        JOIN enrollments e ON e.id = sp.enrollment_id
+                        JOIN class_attendance a
+                          ON a.subscription_period_id = sp.id
+                         AND a.session_id = %s
+                         AND a.attendance_status = 'absent'
+                        JOIN live_sessions s ON s.id = a.session_id
+                        WHERE e.student_id = %s AND sp.makeup_status = 'available'
+                          AND sp.ends_at > NOW() AND s.status <> 'cancelled'
+                        ORDER BY sp.ends_at
+                        LIMIT 1
+                        FOR UPDATE OF sp
+                        """,
+                        (session_id, actor["id"]),
+                    ).fetchone()
+                    if not credit:
+                        self._send_json(
+                            {
+                                "error": (
+                                    "No active make-up credit is available for that missed class."
+                                )
+                            },
+                            status=409,
+                        )
+                        return
+                    updated = conn.execute(
+                        """
+                        UPDATE subscription_periods
+                        SET makeup_status = 'requested', missed_session_id = %s,
+                            requested_at = NOW(), updated_at = NOW()
+                        WHERE id = %s
+                        RETURNING id, makeup_status, missed_session_id
+                        """,
+                        (session_id, credit["id"]),
+                    ).fetchone()
+                    conn.commit()
+                    self._send_json({"success": True, "request": dict(updated)})
+                finally:
+                    conn.close()
+            return
+
+        if path == "/api/tutor/attendance":
+            if not self._require_tutor():
+                return
+            session_id = str(body.get("session_id") or "").strip()
+            records = body.get("records")
+            if not session_id or not isinstance(records, list) or not records:
+                self._send_json(
+                    {"error": "session_id and at least one attendance record are required."},
+                    status=400,
+                )
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    session = conn.execute(
+                        "SELECT * FROM live_sessions WHERE id = %s FOR UPDATE",
+                        (session_id,),
+                    ).fetchone()
+                    if not session:
+                        self._send_json({"error": "Live session not found."}, status=404)
+                        return
+                    if session["status"] == "cancelled":
+                        self._send_json(
+                            {"error": "Cancelled classes cannot have attendance records."},
+                            status=409,
+                        )
+                        return
+                    if session["status"] != "completed":
+                        self._send_json(
+                            {
+                                "error": (
+                                    "Mark the session completed before recording attendance."
+                                )
+                            },
+                            status=409,
+                        )
+                        return
+                    actor_id = self._actor_user_id()
+                    for record in records:
+                        if not isinstance(record, dict):
+                            self._send_json(
+                                {"error": "Each attendance record must be an object."},
+                                status=400,
+                            )
+                            return
+                        enrollment_id = str(record.get("enrollment_id") or "").strip()
+                        attendance_status = str(record.get("status") or "").strip()
+                        if not enrollment_id or attendance_status not in {"present", "absent"}:
+                            self._send_json(
+                                {"error": "Each record needs an enrollment_id and valid status."},
+                                status=400,
+                            )
+                            return
+                        enrollment = conn.execute(
+                            """
+                            SELECT id, student_id FROM enrollments
+                            WHERE id = %s AND course_id = %s
+                              AND payment_status = 'completed'
+                              AND (
+                                  plan_type <> 'monthly_pass'
+                                  OR EXISTS (
+                                      SELECT 1 FROM subscription_periods sp
+                                      WHERE sp.enrollment_id = enrollments.id
+                                        AND %s >=
+                                            (sp.starts_at AT TIME ZONE 'Africa/Nairobi')::date
+                                        AND %s <
+                                            (sp.ends_at AT TIME ZONE 'Africa/Nairobi')::date
+                                  )
+                              )
+                            """,
+                            (
+                                enrollment_id,
+                                session["course_id"],
+                                session["session_date"],
+                                session["session_date"],
+                            ),
+                        ).fetchone()
+                        if not enrollment:
+                            self._send_json(
+                                {"error": "An attendance record references an inactive enrollment."},
+                                status=409,
+                            )
+                            return
+                        period = conn.execute(
+                            """
+                            SELECT id FROM subscription_periods
+                            WHERE enrollment_id = %s
+                              AND %s >= (starts_at AT TIME ZONE 'Africa/Nairobi')::date
+                              AND %s < (ends_at AT TIME ZONE 'Africa/Nairobi')::date
+                            ORDER BY starts_at DESC LIMIT 1
+                            """,
+                            (
+                                enrollment_id,
+                                session["session_date"],
+                                session["session_date"],
+                            ),
+                        ).fetchone()
+                        if attendance_status == "present" and period:
+                            makeup = conn.execute(
+                                """
+                                SELECT makeup_status FROM subscription_periods
+                                WHERE id = %s AND missed_session_id = %s
+                                """,
+                                (period["id"], session_id),
+                            ).fetchone()
+                            if makeup and makeup["makeup_status"] in {"scheduled", "used"}:
+                                self._send_json(
+                                    {
+                                        "error": (
+                                            "Attendance cannot be changed after a make-up "
+                                            "has been scheduled or used."
+                                        )
+                                    },
+                                    status=409,
+                                )
+                                return
+                            if makeup and makeup["makeup_status"] == "requested":
+                                conn.execute(
+                                    """
+                                    UPDATE subscription_periods
+                                    SET makeup_status = 'available', missed_session_id = NULL,
+                                        makeup_session_id = NULL, requested_at = NULL,
+                                        updated_at = NOW()
+                                    WHERE id = %s
+                                    """,
+                                    (period["id"],),
+                                )
+                        conn.execute(
+                            """
+                            INSERT INTO class_attendance (
+                                session_id, enrollment_id, student_id,
+                                attendance_status, subscription_period_id, marked_by
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (session_id, enrollment_id) DO UPDATE SET
+                                attendance_status = EXCLUDED.attendance_status,
+                                subscription_period_id = EXCLUDED.subscription_period_id,
+                                marked_by = EXCLUDED.marked_by,
+                                marked_at = NOW()
+                            """,
+                            (
+                                session_id,
+                                enrollment_id,
+                                enrollment["student_id"],
+                                attendance_status,
+                                period["id"] if period else None,
+                                actor_id,
+                            ),
+                        )
+                    conn.commit()
+                    self._send_json({"success": True})
+                except Exception:
+                    conn.rollback()
+                    raise
+                finally:
+                    conn.close()
+            return
+
+        if path == "/api/tutor/makeups/update":
+            if not self._require_tutor():
+                return
+            credit_id = str(body.get("credit_id") or "").strip()
+            action = str(body.get("action") or "").strip()
+            if not credit_id or action not in {"schedule", "complete"}:
+                self._send_json(
+                    {"error": "credit_id and a valid action are required."}, status=400
+                )
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    credit = conn.execute(
+                        """
+                        SELECT sp.*, e.course_id
+                        FROM subscription_periods sp
+                        JOIN enrollments e ON e.id = sp.enrollment_id
+                        WHERE sp.id = %s FOR UPDATE OF sp
+                        """,
+                        (credit_id,),
+                    ).fetchone()
+                    if not credit:
+                        self._send_json({"error": "Make-up request not found."}, status=404)
+                        return
+                    if action == "schedule":
+                        session_id = str(body.get("makeup_session_id") or "").strip()
+                        session = conn.execute(
+                            """
+                            SELECT id, status FROM live_sessions
+                            WHERE id = %s AND course_id = %s
+                              AND session_date >= CURRENT_DATE AND status = 'scheduled'
+                            """,
+                            (session_id, credit["course_id"]),
+                        ).fetchone()
+                        if (
+                            credit["makeup_status"] not in {"requested", "scheduled"}
+                            or not session
+                            or session["status"] == "cancelled"
+                        ):
+                            self._send_json(
+                                {
+                                    "error": (
+                                        "Choose a future scheduled class in the same course "
+                                        "for an open make-up request."
+                                    )
+                                },
+                                status=409,
+                            )
+                            return
+                        conn.execute(
+                            """
+                            UPDATE subscription_periods
+                            SET makeup_status = 'scheduled', makeup_session_id = %s,
+                                updated_at = NOW()
+                            WHERE id = %s
+                            """,
+                            (session_id, credit_id),
+                        )
+                    else:
+                        makeup_session_id = credit["makeup_session_id"]
+                        session = conn.execute(
+                            "SELECT status FROM live_sessions WHERE id = %s",
+                            (makeup_session_id,),
+                        ).fetchone()
+                        if (
+                            credit["makeup_status"] != "scheduled"
+                            or not session
+                            or session["status"] != "completed"
+                        ):
+                            self._send_json(
+                                {"error": "Mark the scheduled make-up class completed first."},
+                                status=409,
+                            )
+                            return
+                        conn.execute(
+                            """
+                            UPDATE subscription_periods
+                            SET makeup_status = 'used', updated_at = NOW()
+                            WHERE id = %s
+                            """,
+                            (credit_id,),
+                        )
+                    conn.commit()
+                    self._send_json({"success": True})
+                finally:
+                    conn.close()
             return
 
         if path == "/api/auth/register":
@@ -816,7 +2697,8 @@ class LughaHandler(BaseHTTPRequestHandler):
                         """
                         INSERT INTO users (uid, full_name, email, password_hash, role)
                         VALUES (%s, %s, %s, %s, 'student')
-                        RETURNING uid, full_name, email, role, is_admin, is_active, created_at
+                        RETURNING uid, full_name, email, role, is_admin, is_active,
+                                  has_test_access, auth_session_version, created_at
                         """,
                         (user_uid, full_name, email, password_hash),
                     ).fetchone()
@@ -824,7 +2706,9 @@ class LughaHandler(BaseHTTPRequestHandler):
                     self._send_json(
                         {"user": auth_user_payload(row)},
                         status=201,
-                        set_cookie=self._session_cookie(row["uid"]),
+                        set_cookie=self._session_cookie(
+                            row["uid"], int(row["auth_session_version"])
+                        ),
                     )
                 except psycopg.errors.UniqueViolation:
                     conn.rollback()
@@ -851,6 +2735,7 @@ class LughaHandler(BaseHTTPRequestHandler):
                     row = conn.execute(
                         """
                         SELECT uid, full_name, email, role, is_admin, is_active,
+                               has_test_access, auth_session_version,
                                created_at, last_login_at, password_hash
                         FROM users
                         WHERE LOWER(email) = %s AND role = 'student'
@@ -876,7 +2761,9 @@ class LughaHandler(BaseHTTPRequestHandler):
                     conn.commit()
                     self._send_json(
                         {"user": auth_user_payload(row)},
-                        set_cookie=self._session_cookie(row["uid"]),
+                        set_cookie=self._session_cookie(
+                            row["uid"], int(row["auth_session_version"])
+                        ),
                     )
                 finally:
                     conn.close()
@@ -939,6 +2826,7 @@ class LughaHandler(BaseHTTPRequestHandler):
                     row = conn.execute(
                         """
                         SELECT uid, full_name, email, role, is_admin, is_active,
+                               has_test_access, auth_session_version,
                                created_at, last_login_at, password_hash, admin_pin_hash
                         FROM users
                         WHERE LOWER(email) = %s AND role = 'tutor' AND is_admin = TRUE
@@ -994,7 +2882,9 @@ class LughaHandler(BaseHTTPRequestHandler):
                     conn.commit()
                     self._send_json(
                         {"user": auth_user_payload(row)},
-                        set_cookie=self._session_cookie(row["uid"]),
+                        set_cookie=self._session_cookie(
+                            row["uid"], int(row["auth_session_version"])
+                        ),
                     )
                 finally:
                     conn.close()
@@ -1126,6 +3016,16 @@ class LughaHandler(BaseHTTPRequestHandler):
                     if not row:
                         self._send_json({"error": "Enrollment record not found"}, status=404)
                         return
+                    if bool(row.get("is_test_access", False)):
+                        self._send_json(
+                            {
+                                "error": (
+                                    "Manage test access from Admin & Security; it is not a payment enrollment."
+                                )
+                            },
+                            status=409,
+                        )
+                        return
                     if action == "verify":
                         payment_status = "completed"
                         verified = True
@@ -1189,7 +3089,7 @@ class LughaHandler(BaseHTTPRequestHandler):
             end_time_eat = str(body.get("end_time_eat") or "").strip()
             topic = str(body.get("topic") or "").strip()
             status_val = str(body.get("status") or "scheduled").strip()
-            if status_val not in {"scheduled", "live_now", "completed"}:
+            if status_val not in {"scheduled", "live_now", "completed", "cancelled"}:
                 status_val = "scheduled"
 
             if not course_id or not session_date or not start_time_eat or not end_time_eat or not topic:
@@ -1269,7 +3169,12 @@ class LughaHandler(BaseHTTPRequestHandler):
                 return
             session_id = str(body.get("session_id") or "").strip()
             status_val = str(body.get("status") or "").strip()
-            if not session_id or status_val not in {"scheduled", "live_now", "completed"}:
+            if not session_id or status_val not in {
+                "scheduled",
+                "live_now",
+                "completed",
+                "cancelled",
+            }:
                 self._send_json({"error": "Valid session_id and status are required."}, status=400)
                 return
 
@@ -1525,7 +3430,8 @@ class LughaHandler(BaseHTTPRequestHandler):
                         UPDATE users
                         SET is_active = %s
                         WHERE id = %s
-                        RETURNING uid, full_name, email, role, is_admin, is_active, created_at
+                        RETURNING uid, full_name, email, role, is_admin, is_active,
+                                  has_test_access, created_at
                         """,
                         (next_active, user_row["id"]),
                     ).fetchone()
@@ -1541,6 +3447,330 @@ class LughaHandler(BaseHTTPRequestHandler):
                     )
                     conn.commit()
                     self._send_json({"success": True, "user": auth_user_payload(updated)})
+                finally:
+                    conn.close()
+            return
+
+        if path == "/api/tutor/users/toggle-test-access":
+            if not self._require_tutor():
+                return
+            uid = str(body.get("uid") or "").strip()
+            if not uid:
+                self._send_json({"error": "uid is required."}, status=400)
+                return
+
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    user = conn.execute(
+                        """
+                        SELECT id, uid, email, full_name, role, is_active, has_test_access
+                        FROM users WHERE uid = %s FOR UPDATE
+                        """,
+                        (uid,),
+                    ).fetchone()
+                    if not user:
+                        self._send_json({"error": "Student account not found."}, status=404)
+                        return
+                    if user["role"] != "student":
+                        self._send_json(
+                            {"error": "Test course access can only be assigned to student accounts."},
+                            status=400,
+                        )
+                        return
+
+                    enable_test_access = not bool(user["has_test_access"])
+                    if enable_test_access:
+                        existing_test_user = conn.execute(
+                            """
+                            SELECT email FROM users
+                            WHERE has_test_access = TRUE AND id <> %s
+                            LIMIT 1
+                            """,
+                            (user["id"],),
+                        ).fetchone()
+                        if existing_test_user:
+                            self._send_json(
+                                {
+                                    "error": (
+                                        "Only one student test account can be active. "
+                                        "Remove access from the current test account first."
+                                    )
+                                },
+                                status=409,
+                            )
+                            return
+                        courses = conn.execute(
+                            """
+                            SELECT id, jitsi_room_name, lessons_count
+                            FROM courses ORDER BY id ASC
+                            """
+                        ).fetchall()
+                        if not courses:
+                            self._send_json(
+                                {"error": "Create at least one course before granting test access."},
+                                status=409,
+                            )
+                            return
+                        for course in courses:
+                            active_enrollment = conn.execute(
+                                """
+                                SELECT id FROM enrollments
+                                WHERE student_id = %s AND course_id = %s
+                                  AND payment_status = 'completed'
+                                  AND (
+                                      plan_type <> 'monthly_pass'
+                                      OR expires_at > NOW()
+                                  )
+                                LIMIT 1
+                                """,
+                                (user["id"], course["id"]),
+                            ).fetchone()
+                            if active_enrollment:
+                                continue
+                            conn.execute(
+                                """
+                                INSERT INTO enrollments (
+                                    id, student_id, course_id, plan_type, amount_kes,
+                                    payment_method, transaction_ref, payment_status,
+                                    jitsi_room_url, is_ready_for_class, total_modules,
+                                    is_test_access
+                                )
+                                VALUES (
+                                    %s, %s, %s, 'per_session', 0,
+                                    'mpesa', %s, 'completed', %s, FALSE, %s, TRUE
+                                )
+                                """,
+                                (
+                                    f"test_{uuid.uuid4().hex}",
+                                    user["id"],
+                                    course["id"],
+                                    f"TEST-{uuid.uuid4().hex}",
+                                    f"https://meet.jit.si/{course['jitsi_room_name']}",
+                                    course["lessons_count"],
+                                ),
+                            )
+                    else:
+                        conn.execute(
+                            """
+                            DELETE FROM enrollments
+                            WHERE student_id = %s AND is_test_access = TRUE
+                            """,
+                            (user["id"],),
+                        )
+
+                    updated = conn.execute(
+                        """
+                        UPDATE users SET has_test_access = %s
+                        WHERE id = %s
+                        RETURNING uid, full_name, email, role, is_admin, is_active,
+                                  has_test_access, created_at
+                        """,
+                        (enable_test_access, user["id"]),
+                    ).fetchone()
+                    action = (
+                        "STUDENT_TEST_ACCESS_GRANTED"
+                        if enable_test_access
+                        else "STUDENT_TEST_ACCESS_REVOKED"
+                    )
+                    log_audit(
+                        conn,
+                        user_email=self._actor_email(),
+                        role="tutor_admin",
+                        endpoint="/api/tutor/users/toggle-test-access",
+                        action=action,
+                        status="200_OK",
+                        details=(
+                            f"{'Granted' if enable_test_access else 'Revoked'} full course test "
+                            f"access for student {user['email']}."
+                        ),
+                    )
+                    test_enrollments = [
+                        dict(row)
+                        for row in conn.execute(
+                            """
+                            SELECT e.*, c.title AS course_title, c.language_name,
+                                   c.audience, c.jitsi_room_name,
+                                   u.uid AS student_uid, u.full_name AS student_name,
+                                   u.email AS student_email
+                            FROM enrollments e
+                            JOIN courses c ON c.id = e.course_id
+                            JOIN users u ON u.id = e.student_id
+                            WHERE e.student_id = %s AND e.is_test_access = TRUE
+                            ORDER BY c.id ASC
+                            """,
+                            (user["id"],),
+                        ).fetchall()
+                    ]
+                    conn.commit()
+                    self._send_json(
+                        {
+                            "success": True,
+                            "user": auth_user_payload(updated),
+                            "test_enrollments": test_enrollments,
+                        }
+                    )
+                except psycopg.errors.UniqueViolation:
+                    conn.rollback()
+                    self._send_json(
+                        {
+                            "error": (
+                                "Only one student test account can be active. "
+                                "Remove access from the current test account first."
+                            )
+                        },
+                        status=409,
+                    )
+                except Exception:
+                    conn.rollback()
+                    raise
+                finally:
+                    conn.close()
+            return
+
+        if path == "/api/tutor/users/credentials":
+            if not self._require_tutor():
+                return
+            actor = self._authenticated_user()
+            target_uid = str(body.get("target_uid") or "").strip()
+            admin_password = body.get("admin_password")
+            admin_pin = body.get("admin_pin")
+            new_password = body.get("new_password", "")
+            generate_pin = body.get("generate_pin")
+            if (
+                not target_uid
+                or len(target_uid) > 128
+                or not isinstance(admin_password, str)
+                or not admin_password
+                or not isinstance(admin_pin, str)
+                or not admin_pin
+                or not isinstance(new_password, str)
+                or (new_password and not 12 <= len(new_password) <= 1024)
+                or type(generate_pin) is not bool
+                or (not new_password and not generate_pin)
+            ):
+                self._send_json(
+                    {
+                        "error": (
+                            "Choose a tutor and provide your current password and PIN. "
+                            "Enter a new password of at least 12 characters or generate a new PIN."
+                        )
+                    },
+                    status=400,
+                )
+                return
+
+            generated_pin = None
+            if generate_pin:
+                disallowed_pins = {"000000", "111111", "123456", "654321", "999999"}
+                while generated_pin is None or generated_pin in disallowed_pins:
+                    generated_pin = f"{secrets.randbelow(1_000_000):06d}"
+
+            if not actor:
+                self._send_json({"error": "Authentication required."}, status=401)
+                return
+
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    admin = conn.execute(
+                        """
+                        SELECT password_hash, admin_pin_hash
+                        FROM users
+                        WHERE id = %s AND role = 'tutor' AND is_admin = TRUE
+                          AND is_active = TRUE
+                        """,
+                        (actor["id"],),
+                    ).fetchone()
+                    if (
+                        not admin
+                        or not verify_password(admin_password, admin["password_hash"])
+                        or not verify_password(admin_pin, admin["admin_pin_hash"] or "")
+                    ):
+                        log_audit(
+                            conn,
+                            user_email=actor["email"],
+                            role="tutor_admin",
+                            endpoint="/api/tutor/users/credentials",
+                            action="TUTOR_CREDENTIAL_UPDATE_REJECTED",
+                            status="403_FORBIDDEN",
+                            details="Credential update rejected because re-authentication failed.",
+                        )
+                        conn.commit()
+                        self._send_json(
+                            {"error": "Current administrator password or PIN is incorrect."},
+                            status=403,
+                        )
+                        return
+
+                    target = conn.execute(
+                        """
+                        SELECT id, uid, full_name, email, role
+                        FROM users WHERE uid = %s FOR UPDATE
+                        """,
+                        (target_uid,),
+                    ).fetchone()
+                    if not target:
+                        self._send_json({"error": "Tutor account not found."}, status=404)
+                        return
+                    if target["role"] != "tutor":
+                        self._send_json(
+                            {"error": "Credential resets are restricted to tutor accounts."},
+                            status=400,
+                        )
+                        return
+
+                    password_hash = hash_password(new_password) if new_password else None
+                    pin_hash = hash_password(generated_pin) if generated_pin else None
+                    updated = conn.execute(
+                        """
+                        UPDATE users
+                        SET password_hash = COALESCE(%s, password_hash),
+                            admin_pin_hash = COALESCE(%s, admin_pin_hash),
+                            auth_session_version = auth_session_version + 1
+                        WHERE id = %s
+                        RETURNING uid, full_name, email
+                        """,
+                        (password_hash, pin_hash, target["id"]),
+                    ).fetchone()
+                    changed = []
+                    if password_hash:
+                        changed.append("password")
+                    if pin_hash:
+                        changed.append("security PIN")
+                    log_audit(
+                        conn,
+                        user_email=actor["email"],
+                        role="tutor_admin",
+                        endpoint="/api/tutor/users/credentials",
+                        action="TUTOR_CREDENTIALS_UPDATED",
+                        status="200_OK",
+                        details=(
+                            f"Updated {' and '.join(changed)} for tutor {target['email']}; "
+                            "existing sessions were invalidated."
+                        ),
+                    )
+                    conn.commit()
+                    self._send_json(
+                        {
+                            "success": True,
+                            "target_user": {
+                                "uid": updated["uid"],
+                                "fullName": updated["full_name"],
+                                "email": updated["email"],
+                            },
+                            "password_changed": bool(password_hash),
+                            "generated_pin": generated_pin,
+                        },
+                        set_cookie=(
+                            self._session_cookie()
+                            if target["uid"] == actor["uid"]
+                            else None
+                        ),
+                    )
+                except Exception:
+                    conn.rollback()
+                    raise
                 finally:
                     conn.close()
             return

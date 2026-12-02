@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS users (
     role            VARCHAR(20) NOT NULL DEFAULT 'student'
                     CHECK (role IN ('student', 'tutor')),
     is_admin        BOOLEAN NOT NULL DEFAULT FALSE,
+    has_test_access BOOLEAN NOT NULL DEFAULT FALSE,
+    auth_session_version INTEGER NOT NULL DEFAULT 0,
     admin_pin_hash  TEXT,
     country_code    VARCHAR(10) DEFAULT 'KE',
     is_active       BOOLEAN NOT NULL DEFAULT TRUE,
@@ -35,8 +37,15 @@ CREATE TABLE IF NOT EXISTS users (
     CONSTRAINT chk_student_never_admin CHECK (role = 'tutor' OR is_admin = FALSE)
 );
 
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS has_test_access BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS auth_session_version INTEGER NOT NULL DEFAULT 0;
+
 CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
 CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_single_test_access_account
+    ON users(has_test_access) WHERE has_test_access = TRUE;
 
 -- 2. COURSES (KENYAN & FOREIGN, ADULT 3-HR & CHILDREN 1-HR)
 CREATE TABLE IF NOT EXISTS courses (
@@ -82,6 +91,7 @@ CREATE TABLE IF NOT EXISTS enrollments (
     transaction_ref         VARCHAR(100) UNIQUE NOT NULL,
     payment_status          VARCHAR(20) NOT NULL DEFAULT 'pending'
                             CHECK (payment_status IN ('pending', 'completed', 'revoked')),
+    is_test_access          BOOLEAN NOT NULL DEFAULT FALSE,
     jitsi_room_url          TEXT NOT NULL,
     preferred_slot          VARCHAR(150),
     is_ready_for_class      BOOLEAN NOT NULL DEFAULT FALSE,
@@ -93,9 +103,27 @@ CREATE TABLE IF NOT EXISTS enrollments (
     updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE enrollments
+    ADD COLUMN IF NOT EXISTS is_test_access BOOLEAN NOT NULL DEFAULT FALSE;
+
 CREATE INDEX IF NOT EXISTS idx_enrollments_student ON enrollments(student_id);
 CREATE INDEX IF NOT EXISTS idx_enrollments_course ON enrollments(course_id);
 CREATE INDEX IF NOT EXISTS idx_enrollments_status ON enrollments(payment_status);
+
+CREATE TABLE IF NOT EXISTS api_payment_transactions (
+    reference           VARCHAR(120) PRIMARY KEY,
+    student_id          INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    course_id           VARCHAR(64) NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+    plan_type           VARCHAR(20) NOT NULL CHECK (plan_type IN ('per_session', 'monthly_pass')),
+    amount_kes          NUMERIC(10, 2) NOT NULL CHECK (amount_kes > 0),
+    payment_method      VARCHAR(20) NOT NULL CHECK (payment_method IN ('mpesa', 'visa')),
+    status              VARCHAR(30) NOT NULL DEFAULT 'initialized',
+    provider_response   JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    verified_at         TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_payments_student ON api_payment_transactions(student_id, created_at DESC);
 
 -- 5. STUDENT MODULE PROGRESS TRACKING (MONITORED BY TUTOR)
 CREATE TABLE IF NOT EXISTS student_module_progress (
@@ -123,6 +151,21 @@ CREATE TABLE IF NOT EXISTS shared_materials (
 
 CREATE INDEX IF NOT EXISTS idx_materials_course ON shared_materials(course_id);
 CREATE INDEX IF NOT EXISTS idx_materials_type ON shared_materials(material_type);
+
+CREATE TABLE IF NOT EXISTS word_game_items (
+    id                  VARCHAR(128) PRIMARY KEY,
+    course_id           VARCHAR(64) NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+    target_word         VARCHAR(120) NOT NULL,
+    english_translation VARCHAR(120) NOT NULL,
+    clue                VARCHAR(240) NOT NULL DEFAULT '',
+    lang_code           VARCHAR(20) NOT NULL DEFAULT 'en-US',
+    audio_material_id   VARCHAR(128) REFERENCES shared_materials(id) ON DELETE SET NULL,
+    created_by          INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE(course_id, target_word)
+);
+
+CREATE INDEX IF NOT EXISTS idx_word_game_items_course ON word_game_items(course_id);
 
 -- 7. TESTS & STUDENT PROGRESS ASSESSMENTS
 CREATE TABLE IF NOT EXISTS tests (
@@ -172,11 +215,14 @@ CREATE TABLE IF NOT EXISTS audio_submissions (
 CREATE TABLE IF NOT EXISTS word_game_scores (
     id              VARCHAR(128) PRIMARY KEY,
     student_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    course_id       VARCHAR(64) NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
     language_name   VARCHAR(100) NOT NULL,
     score           INTEGER NOT NULL CHECK (score >= 0),
     pairs_matched   INTEGER NOT NULL CHECK (pairs_matched >= 0),
     played_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE INDEX IF NOT EXISTS idx_word_game_scores_course ON word_game_scores(course_id, played_at DESC);
 
 -- 10. TUTOR RATINGS & STUDENT SATISFACTION FEEDBACK
 CREATE TABLE IF NOT EXISTS tutor_ratings (
@@ -201,12 +247,42 @@ CREATE TABLE IF NOT EXISTS live_sessions (
     topic           VARCHAR(200) NOT NULL,
     jitsi_room_url  TEXT NOT NULL,
     status          VARCHAR(20) NOT NULL DEFAULT 'scheduled'
-                    CHECK (status IN ('scheduled', 'live_now', 'completed')),
+                    CHECK (status IN ('scheduled', 'live_now', 'completed', 'cancelled')),
     updated_by      INTEGER REFERENCES users(id) ON DELETE SET NULL,
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_live_sessions_date ON live_sessions(session_date);
+
+CREATE TABLE IF NOT EXISTS subscription_periods (
+    id                  VARCHAR(128) PRIMARY KEY,
+    enrollment_id       VARCHAR(128) NOT NULL REFERENCES enrollments(id) ON DELETE CASCADE,
+    payment_reference   VARCHAR(120) NOT NULL UNIQUE REFERENCES api_payment_transactions(reference),
+    starts_at           TIMESTAMPTZ NOT NULL,
+    ends_at             TIMESTAMPTZ NOT NULL,
+    makeup_status       VARCHAR(20) NOT NULL DEFAULT 'available'
+                        CHECK (makeup_status IN ('available', 'requested', 'scheduled', 'used')),
+    missed_session_id   VARCHAR(128) REFERENCES live_sessions(id) ON DELETE SET NULL,
+    makeup_session_id   VARCHAR(128) REFERENCES live_sessions(id) ON DELETE SET NULL,
+    requested_at        TIMESTAMPTZ,
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_subscription_periods_enrollment ON subscription_periods(enrollment_id, ends_at DESC);
+
+CREATE TABLE IF NOT EXISTS class_attendance (
+    id                  BIGSERIAL PRIMARY KEY,
+    session_id          VARCHAR(128) NOT NULL REFERENCES live_sessions(id) ON DELETE CASCADE,
+    enrollment_id       VARCHAR(128) NOT NULL REFERENCES enrollments(id) ON DELETE CASCADE,
+    student_id          INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    attendance_status   VARCHAR(20) NOT NULL CHECK (attendance_status IN ('present', 'absent')),
+    subscription_period_id VARCHAR(128) REFERENCES subscription_periods(id) ON DELETE SET NULL,
+    marked_by           INTEGER NOT NULL REFERENCES users(id),
+    marked_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE(session_id, enrollment_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_class_attendance_student ON class_attendance(student_id, marked_at DESC);
 
 -- 12. EMAIL CLASS-TIME UPDATES SENT BY TUTOR TO ENROLLED STUDENTS
 CREATE TABLE IF NOT EXISTS class_email_notifications (
@@ -246,6 +322,7 @@ SELECT
     COUNT(*) FILTER (WHERE plan_type = 'per_session') AS per_session_count,
     COALESCE(SUM(amount_kes) FILTER (WHERE payment_status = 'completed'), 0) AS total_revenue_kes
 FROM enrollments
+WHERE is_test_access = FALSE
 GROUP BY DATE(enrolled_at AT TIME ZONE 'Africa/Nairobi')
 ORDER BY transaction_date DESC;
 

@@ -198,14 +198,25 @@ function mapApiEnrollment(
   return {
     id: String(raw.enrollment_id ?? raw.id ?? `enr-${Date.now()}`),
     studentUid: String(
-      raw.studentUid ?? raw.student_id ?? studentObj?.uid ?? studentObj?.id ?? ''
+      raw.studentUid ??
+        raw.student_uid ??
+        studentObj?.uid ??
+        raw.student_id ??
+        studentObj?.id ??
+        ''
     ),
-    studentName: String(raw.studentName ?? studentObj?.full_name ?? 'Student'),
-    studentEmail: String(raw.studentEmail ?? studentObj?.email ?? ''),
+    studentName: String(raw.studentName ?? raw.student_name ?? studentObj?.full_name ?? 'Student'),
+    studentEmail: String(raw.studentEmail ?? raw.student_email ?? studentObj?.email ?? ''),
     courseId,
-    courseTitle: String(raw.courseTitle ?? courseObj?.title ?? matchedCourse?.title ?? ''),
+    courseTitle: String(
+      raw.courseTitle ?? raw.course_title ?? courseObj?.title ?? matchedCourse?.title ?? ''
+    ),
     languageName: String(
-      raw.languageName ?? courseObj?.language_name ?? matchedCourse?.languageName ?? ''
+      raw.languageName ??
+        raw.language_name ??
+        courseObj?.language_name ??
+        matchedCourse?.languageName ??
+        ''
     ),
     audience,
     planType:
@@ -216,6 +227,7 @@ function mapApiEnrollment(
     paymentMethod:
       raw.payment_method === 'visa' || raw.paymentMethod === 'visa' ? 'visa' : 'mpesa',
     transactionRef: String(raw.transaction_ref ?? raw.transactionRef ?? raw.payment_ref ?? ''),
+    isTestAccess: Boolean(raw.is_test_access ?? raw.isTestAccess ?? false),
     paymentStatus:
       raw.payment_status === 'revoked' || raw.paymentStatus === 'revoked'
         ? 'revoked'
@@ -244,6 +256,12 @@ function mapApiEnrollment(
     enrolledAt: String(
       raw.enrolled_at ?? raw.enrolledAt ?? new Date().toISOString().slice(0, 10)
     ),
+    expiresAt:
+      typeof raw.expires_at === 'string'
+        ? raw.expires_at
+        : typeof raw.expiresAt === 'string'
+          ? raw.expiresAt
+          : null,
     updatedAt: String(
       raw.updated_at ?? raw.updatedAt ?? new Date().toISOString().slice(0, 10)
     ),
@@ -277,7 +295,9 @@ function mapApiLiveSession(
   const matched = coursesList.find((c) => c.id === courseId);
   const rawStatus = String(raw.status ?? 'scheduled');
   const status: DailyLiveSession['status'] =
-    rawStatus === 'live_now' || rawStatus === 'completed' ? rawStatus : 'scheduled';
+    rawStatus === 'live_now' || rawStatus === 'completed' || rawStatus === 'cancelled'
+      ? rawStatus
+      : 'scheduled';
 
   return {
     id: String(raw.id ?? `sess-${Date.now()}`),
@@ -409,8 +429,10 @@ function mapApiRating(
 function mapApiWordGameScore(raw: Record<string, unknown>): WordGameScore {
   return {
     id: String(raw.id ?? `wg-${Date.now()}`),
-    studentUid: String(raw.studentUid ?? raw.student_id ?? ''),
+    studentUid: String(raw.studentUid ?? raw.student_uid ?? raw.student_id ?? ''),
     studentName: String(raw.studentName ?? raw.student_name ?? 'Student'),
+    courseId: String(raw.course_id ?? raw.courseId ?? ''),
+    courseTitle: String(raw.course_title ?? raw.courseTitle ?? ''),
     languageName: String(raw.language_name ?? raw.languageName ?? ''),
     score: Number(raw.score ?? 0),
     pairsMatched: Number(raw.pairs_matched ?? raw.pairsMatched ?? 0),
@@ -596,6 +618,87 @@ export default function App() {
   }, [currentUser, courses]);
 
   useEffect(() => {
+    if (!currentUser || currentUser.role !== 'student') return;
+    let active = true;
+    setEnrollments([]);
+
+    fetch('/api/me/state')
+      .then(async (response) => {
+        if (!response.ok) {
+          const data = await response.json().catch(() => null);
+          throw new Error(data?.error || 'Unable to load your enrollments.');
+        }
+        return response.json();
+      })
+      .then((data) => {
+        if (!active || !Array.isArray(data.enrollments)) return;
+        setEnrollments(
+          (data.enrollments as Record<string, unknown>[]).map((raw) =>
+            mapApiEnrollment(raw, courses)
+          )
+        );
+        if (Array.isArray(data.submissions)) {
+          setAudioSubmissions(data.submissions.map(mapApiAudioSubmission));
+        }
+        if (Array.isArray(data.live_sessions)) {
+          setLiveSessions(
+            (data.live_sessions as Record<string, unknown>[]).map((session) =>
+              mapApiLiveSession(session, courses)
+            )
+          );
+        }
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          console.error(
+            'Unable to load student enrollments:',
+            error instanceof Error ? error.message : error
+          );
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [currentUser, courses]);
+
+  useEffect(() => {
+    if (!currentUser || currentUser.role !== 'student') return;
+    let active = true;
+
+    fetch('/api/materials')
+      .then(async (response) => {
+        if (!response.ok) {
+          const data = await response.json().catch(() => null);
+          throw new Error(data?.error || 'Unable to load course materials.');
+        }
+        return response.json();
+      })
+      .then((data) => {
+        if (!active || !Array.isArray(data.materials)) return;
+        const uploadedMaterials = (data.materials as Record<string, unknown>[]).map((material) =>
+          mapApiMaterial(material, courses)
+        );
+        setMaterials((previous) => [
+          ...uploadedMaterials,
+          ...previous.filter((material) => !material.id.startsWith('mat_')),
+        ]);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          console.error(
+            'Unable to load student course materials:',
+            error instanceof Error ? error.message : error
+          );
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [currentUser, courses]);
+
+  useEffect(() => {
     if (!currentUser || currentUser.role !== 'tutor' || !currentUser.isAdmin) return;
     let active = true;
 
@@ -603,14 +706,14 @@ export default function App() {
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!active || !data) return;
-        if (Array.isArray(data.all_roster) && data.all_roster.length > 0) {
+        if (Array.isArray(data.all_roster)) {
           setEnrollments(
             (data.all_roster as Record<string, unknown>[]).map((r) =>
               mapApiEnrollment(r, courses)
             )
           );
         }
-        if (Array.isArray(data.audio_submissions) && data.audio_submissions.length > 0) {
+        if (Array.isArray(data.audio_submissions)) {
           setAudioSubmissions(
             (data.audio_submissions as Record<string, unknown>[]).map(mapApiAudioSubmission)
           );
@@ -622,7 +725,7 @@ export default function App() {
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!active || !data) return;
-        if (Array.isArray(data.live_sessions) && data.live_sessions.length > 0) {
+        if (Array.isArray(data.live_sessions)) {
           setLiveSessions(
             (data.live_sessions as Record<string, unknown>[]).map((s) =>
               mapApiLiveSession(s, courses)
@@ -657,7 +760,7 @@ export default function App() {
             )
           );
         }
-        if (Array.isArray(data.word_game_scores) && data.word_game_scores.length > 0) {
+        if (Array.isArray(data.word_game_scores)) {
           setWordGameScores(
             (data.word_game_scores as Record<string, unknown>[]).map(mapApiWordGameScore)
           );
@@ -912,6 +1015,86 @@ export default function App() {
     } catch {}
   };
 
+  const handleToggleTestAccess = async (uid: string): Promise<UserProfile> => {
+    if (!currentUser || currentUser.role !== 'tutor' || !currentUser.isAdmin) {
+      throw new Error('Tutor administrator access is required.');
+    }
+
+    const response = await fetch('/api/tutor/users/toggle-test-access', {
+      method: 'POST',
+      headers: tutorHeaders(),
+      body: JSON.stringify({ uid }),
+    });
+    const data = await response.json();
+    if (!response.ok || !data?.user) {
+      throw new Error(data?.error || 'Unable to update student test access.');
+    }
+
+    const updatedUser = data.user as UserProfile;
+    const testEnrollments = Array.isArray(data.test_enrollments)
+      ? (data.test_enrollments as Record<string, unknown>[]).map((enrollment) =>
+          mapApiEnrollment(enrollment, courses)
+        )
+      : [];
+    setRegisteredUsers((previous) =>
+      previous.map((user) => (user.uid === uid ? updatedUser : user))
+    );
+    setEnrollments((previous) => [
+      ...previous.filter(
+        (enrollment) => !(enrollment.studentUid === uid && enrollment.isTestAccess)
+      ),
+      ...testEnrollments,
+    ]);
+    return updatedUser;
+  };
+
+  const handleUpdateTutorCredentials = async ({
+    targetUid,
+    adminPassword,
+    adminPin,
+    newPassword,
+    generatePin,
+  }: {
+    targetUid: string;
+    adminPassword: string;
+    adminPin: string;
+    newPassword: string;
+    generatePin: boolean;
+  }): Promise<{
+    targetUid: string;
+    targetName: string;
+    passwordChanged: boolean;
+    generatedPin?: string;
+  }> => {
+    if (!currentUser || currentUser.role !== 'tutor' || !currentUser.isAdmin) {
+      throw new Error('Tutor administrator access is required.');
+    }
+
+    const response = await fetch('/api/tutor/users/credentials', {
+      method: 'POST',
+      headers: tutorHeaders(),
+      body: JSON.stringify({
+        target_uid: targetUid,
+        admin_password: adminPassword,
+        admin_pin: adminPin,
+        new_password: newPassword,
+        generate_pin: generatePin,
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok || !data?.target_user?.uid) {
+      throw new Error(data?.error || 'Unable to update tutor credentials.');
+    }
+
+    return {
+      targetUid: String(data.target_user.uid),
+      targetName: String(data.target_user.fullName || 'Tutor'),
+      passwordChanged: Boolean(data.password_changed),
+      generatedPin:
+        typeof data.generated_pin === 'string' ? data.generated_pin : undefined,
+    };
+  };
+
   const handleCreateTutorAccount = async ({
     fullName,
     email,
@@ -1080,17 +1263,21 @@ export default function App() {
     amountKes,
     paymentMethod,
     transactionRef,
+    enrollmentId,
+    expiresAt,
   }: {
     course: Course;
     planType: PlanType;
     amountKes: number;
     paymentMethod: PaymentMethod;
     transactionRef: string;
+    enrollmentId: string;
+    expiresAt: string | null;
   }) => {
     if (!currentUser || currentUser.role !== 'student') return;
 
     const newEnrollment: Enrollment = {
-      id: `enr-${Date.now()}`,
+      id: enrollmentId,
       studentUid: currentUser.uid,
       studentName: currentUser.fullName,
       studentEmail: currentUser.email,
@@ -1114,24 +1301,15 @@ export default function App() {
       completedModuleIds: [],
       testScoreAvg: 0,
       enrolledAt: new Date().toISOString().slice(0, 10),
+      expiresAt,
       updatedAt: new Date().toISOString().slice(0, 10),
     };
 
     setEnrollments((prev) => {
-      const existingIdx = prev.findIndex(
-        (e) => e.courseId === course.id && e.studentUid === currentUser.uid
-      );
+      const existingIdx = prev.findIndex((e) => e.id === enrollmentId);
       if (existingIdx >= 0) {
         const copy = [...prev];
-        copy[existingIdx] = {
-          ...copy[existingIdx],
-          planType,
-          amountKes,
-          paymentMethod,
-          transactionRef,
-          paymentStatus: 'completed',
-          updatedAt: new Date().toISOString().slice(0, 10),
-        };
+        copy[existingIdx] = newEnrollment;
         return copy;
       }
       return [newEnrollment, ...prev];
@@ -1145,20 +1323,6 @@ export default function App() {
       httpStatus: 200,
       details: `${paymentMethod.toUpperCase()} KES ${amountKes} (${transactionRef}) for ${course.languageName}.`,
     });
-    fetch('/api/payments/checkout', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        student_id: currentUser.uid,
-        student_email: currentUser.email,
-        course_id: course.id,
-        plan_type: planType,
-        amount_kes: amountKes,
-        payment_method: paymentMethod,
-        transaction_ref: transactionRef,
-        preferred_slot: newEnrollment.preferredSlot,
-      }),
-    }).catch(() => {});
   };
 
   const handleToggleReady = (enrollmentId: string) => {
@@ -1248,20 +1412,29 @@ export default function App() {
     ]);
   };
 
-  const handleSaveWordGameScore = (languageName: string, score: number, pairsMatched: number) => {
-    if (!currentUser) return;
-    setWordGameScores((prev) => [
-      {
-        id: `wg-${Date.now()}`,
-        studentUid: currentUser.uid,
-        studentName: currentUser.fullName,
-        languageName,
+  const handleSaveWordGameScore = async (
+    courseId: string,
+    score: number,
+    pairsMatched: number
+  ): Promise<void> => {
+    if (!currentUser || currentUser.role !== 'student') {
+      throw new Error('Sign in with a student account to save game progress.');
+    }
+    const response = await fetch('/api/student/word-games/score', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        course_id: courseId,
         score,
-        pairsMatched,
-        playedAt: new Date().toISOString().slice(0, 10),
-      },
-      ...prev,
-    ]);
+        pairs_matched: pairsMatched,
+      }),
+    });
+    const data = await response.json();
+    if (!response.ok || !data?.score) {
+      throw new Error(data?.error || 'Unable to save game progress.');
+    }
+    const savedScore = mapApiWordGameScore(data.score as Record<string, unknown>);
+    setWordGameScores((previous) => [savedScore, ...previous]);
   };
 
   const handleAskQuestion = async ({
@@ -1461,18 +1634,32 @@ export default function App() {
     } catch {}
   };
 
-  const handleAddMaterial = async (mat: Omit<SharedMaterial, 'id' | 'createdAt'>) => {
-    if (!currentUser || currentUser.role !== 'tutor' || !currentUser.isAdmin) return;
-    const tempId = `mat-${Date.now()}`;
-    const localMat: SharedMaterial = {
-      ...mat,
-      id: tempId,
-      createdAt: new Date().toISOString().slice(0, 10),
-    };
-    setMaterials((prev) => [localMat, ...prev]);
+  const handleAddMaterial = async (
+    mat: Omit<SharedMaterial, 'id' | 'createdAt'>,
+    file?: File
+  ): Promise<SharedMaterial> => {
+    if (!currentUser || currentUser.role !== 'tutor' || !currentUser.isAdmin) {
+      throw new Error('Tutor access is required to publish course materials.');
+    }
 
-    try {
-      const res = await fetch('/api/tutor/materials', {
+    let response: Response;
+    if (file) {
+      const query = new URLSearchParams({
+        course_id: mat.courseId,
+        material_type: mat.materialType,
+        title: mat.title,
+        description: mat.description,
+        file_name: file.name,
+      });
+      response = await fetch(`/api/tutor/materials/upload?${query.toString()}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': file.type || 'application/octet-stream',
+        },
+        body: file,
+      });
+    } else {
+      response = await fetch('/api/tutor/materials', {
         method: 'POST',
         headers: tutorHeaders(),
         body: JSON.stringify({
@@ -1485,20 +1672,24 @@ export default function App() {
           duration_label: mat.durationLabel ?? null,
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.material) {
-          const saved = mapApiMaterial(data.material as Record<string, unknown>, courses);
-          setMaterials((prev) =>
-            prev.map((m) =>
-              m.id === tempId
-                ? { ...saved, languageName: mat.languageName, tutorName: mat.tutorName }
-                : m
-            )
-          );
-        }
-      }
-    } catch {}
+    }
+
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new Error(data?.error || 'The resource could not be uploaded.');
+    }
+    if (!data?.material) {
+      throw new Error('The server did not return the saved resource.');
+    }
+
+    const saved = mapApiMaterial(data.material as Record<string, unknown>, courses);
+    const material = {
+      ...saved,
+      languageName: mat.languageName,
+      tutorName: mat.tutorName,
+    };
+    setMaterials((previous) => [material, ...previous.filter((item) => item.id !== material.id)]);
+    return material;
   };
 
   const handleCreateTest = async (test: Omit<LanguageTest, 'id' | 'createdAt'>) => {
@@ -1632,6 +1823,8 @@ export default function App() {
             onCreateTest={handleCreateTest}
             onFeedbackAudio={handleFeedbackAudio}
             onToggleUserSuspended={handleToggleUserSuspended}
+            onToggleTestAccess={handleToggleTestAccess}
+            onUpdateTutorCredentials={handleUpdateTutorCredentials}
             onCreateTutorAccount={handleCreateTutorAccount}
           />
         )}

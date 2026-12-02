@@ -231,7 +231,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               Choose Your Language & Pass
             </h2>
             <p className="text-sm text-[#52525B] max-w-xl">
-              Enroll per session before starting class, or choose the discounted Whole-Month Pass for unlimited live sessions, audio catch-ups, and PDFs.
+              Enroll per session, or choose a 30-day pass for this course. Monthly passes are paid upfront and renewed manually.
             </p>
           </div>
 
@@ -320,7 +320,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     </div>
                   </div>
                   <div>
-                    <div className="text-[#0F6B4B] font-medium">Monthly Unlimited</div>
+                    <div className="text-[#0F6B4B] font-medium">30-Day Course Pass</div>
                     <div className="font-mono font-semibold text-base text-[#0F6B4B] tabular-nums">
                       KES {course.monthlyPassPriceKes.toLocaleString()}
                     </div>

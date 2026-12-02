@@ -32,6 +32,30 @@ The gateway runs Django `collectstatic --noinput` before starting Gunicorn so Wh
 
 The Django seed command no longer grants demo paid access and removes the known `DEMO-MPESA-QK8820` record when rerun against a database seeded by an older version.
 
+## Course Subscriptions and Attendance
+
+The React app's Paystack checkout is verified by the Python API using the server-side `PAYSTACK_SECRET_KEY`. The API reads the price from the selected course, records the payment, and activates access only after Paystack confirms the reference, KES amount, currency, and payment channel. Do not expose the secret key in frontend code. `PAYSTACK_CALLBACK_URL` is optional.
+
+A monthly pass applies to one selected course for 30 days. It is a one-time upfront payment with manual renewal; renewal adds another 30-day period after any remaining time. Students can access only courses with a completed, unexpired enrollment. Tutors mark attendance after completing the scheduled session. Each paid monthly period includes one make-up request when the tutor records an absence; tutor-cancelled sessions should be cancelled and rescheduled separately.
+
+The app controls which course materials and class links it displays, but Jitsi room URLs still depend on Jitsi's own room-access controls. Configure authenticated/private Jitsi rooms if direct-link sharing must also be prevented.
+
+## Temporary Student Test Access
+
+Create the test student through the normal student sign-up flow. A tutor administrator can then open **Admin & Security**, confirm the account belongs to the tester, and grant test access. Signup email ownership is not verified automatically. Only one student test account can be active at a time; it receives access to all current adult and children’s courses, including live-session links, and appears in the tutor’s student roster. Test access is marked in the database, excluded from financial reports, and can be removed from the same screen after testing. No test-account email or password is stored in application source code.
+
+## Tutor Credential Resets
+
+In **Admin & Security**, an authenticated tutor administrator can change their own or another tutor’s password and/or generate a new random six-digit security PIN. The administrator must re-enter their current password and PIN. Replacement passwords must be at least 12 characters; generated PINs are shown once and stored only as hashes. Credential changes invalidate existing sessions for the selected tutor. Share replacement credentials with the account holder through a secure channel.
+
+## Tutor Audio and PDF Uploads
+
+Tutors can upload PDF notes and MP3, WAV, OGG, or M4A audio from the tutor workspace. Files are streamed to private local storage at `backend/private_media/` by default; set `LUGHA_PRIVATE_MEDIA_DIR` to a persistent mounted directory in production. The application does not impose a per-file size cap, but available disk space and hosting, proxy, or network request limits still apply.
+
+## Children’s Word Games
+
+Tutors can create course-specific vocabulary games in the tutor workspace under **Children’s Word Games**. Add up to 30 target-language words per course, their English meanings, optional clues, and pronunciation language codes such as `sw-KE` or `fr-FR`. A tutor recording is optional: upload it as an audio resource for the same course, then select that recording for the word; otherwise, the game uses the student’s browser speech voice. Only students with active access to a children’s course can play its game. Completed rounds are saved and appear in tutor activity reports.
+
 ## Applying `schema.sql`
 
 Set `LUGHA_DATABASE_URL` to the API PostgreSQL connection URL, then apply `schema.sql` to that database:

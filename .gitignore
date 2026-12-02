@@ -9,4 +9,5 @@ coverage/
 __pycache__/
 *.py[cod]
 backend/*.db
+backend/private_media/
 

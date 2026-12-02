@@ -12,6 +12,7 @@ export interface UserProfile {
   role: UserRole;
   isAdmin?: boolean;
   isSuspended?: boolean;
+  hasTestAccess?: boolean;
   adminPin?: string;
   createdAt: string;
 }
@@ -66,6 +67,7 @@ export interface Enrollment {
   amountKes: number;
   paymentMethod: PaymentMethod;
   transactionRef: string;
+  isTestAccess?: boolean;
   paymentStatus: 'completed' | 'pending' | 'revoked';
   jitsiRoomUrl: string;
   preferredSlot: string;
@@ -75,6 +77,7 @@ export interface Enrollment {
   completedModuleIds: string[];
   testScoreAvg: number;
   enrolledAt: string;
+  expiresAt?: string | null;
   updatedAt: string;
 }
 
@@ -88,7 +91,7 @@ export interface DailyLiveSession {
   endTimeEat: string;
   topic: string;
   jitsiRoomUrl: string;
-  status: 'scheduled' | 'live_now' | 'completed';
+  status: 'scheduled' | 'live_now' | 'completed' | 'cancelled';
   tutorName: string;
   updatedAt: string;
 }
@@ -184,6 +187,8 @@ export interface WordGameScore {
   id: string;
   studentUid: string;
   studentName: string;
+  courseId: string;
+  courseTitle?: string;
   languageName: string;
   score: number;
   pairsMatched: number;

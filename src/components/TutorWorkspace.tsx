@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Course,
   CourseQuestion,
@@ -37,6 +37,7 @@ import {
   Trash2,
   Pencil,
   MessageSquare,
+  Gamepad2,
 } from 'lucide-react';
 
 interface TutorWorkspaceProps {
@@ -60,10 +61,26 @@ interface TutorWorkspaceProps {
   onAddOrUpdateLiveSession: (session: Omit<DailyLiveSession, 'id' | 'updatedAt'>) => void;
   onUpdateSessionStatus: (sessionId: string, status: DailyLiveSession['status']) => void;
   onSendClassEmail: (email: Omit<ClassEmailNotification, 'id' | 'sentAt'>) => void;
-  onAddMaterial: (material: Omit<SharedMaterial, 'id' | 'createdAt'>) => void;
+  onAddMaterial: (
+    material: Omit<SharedMaterial, 'id' | 'createdAt'>,
+    file?: File
+  ) => Promise<SharedMaterial>;
   onCreateTest: (test: Omit<LanguageTest, 'id' | 'createdAt'>) => void;
   onFeedbackAudio: (submissionId: string, feedback: string) => void;
   onToggleUserSuspended: (uid: string) => void;
+  onToggleTestAccess: (uid: string) => Promise<UserProfile>;
+  onUpdateTutorCredentials: (input: {
+    targetUid: string;
+    adminPassword: string;
+    adminPin: string;
+    newPassword: string;
+    generatePin: boolean;
+  }) => Promise<{
+    targetUid: string;
+    targetName: string;
+    passwordChanged: boolean;
+    generatedPin?: string;
+  }>;
   onCreateTutorAccount: (params: {
     fullName: string;
     email: string;
@@ -88,6 +105,16 @@ type CourseFormState = {
   imageUrl: string;
   description: string;
 };
+
+interface TutorWordGameItem {
+  id: string;
+  target_word: string;
+  english_translation: string;
+  clue: string;
+  lang_code: string;
+  audio_material_id: string | null;
+  audio_title?: string | null;
+}
 
 function createCourseFormState(audience: 'adult' | 'children' = 'adult'): CourseFormState {
   return {
@@ -152,12 +179,16 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
   onCreateTest,
   onFeedbackAudio,
   onToggleUserSuspended,
+  onToggleTestAccess,
+  onUpdateTutorCredentials,
   onCreateTutorAccount,
 }) => {
   const [section, setSection] = useState<
     | 'students'
     | 'courses'
     | 'live_schedule'
+    | 'attendance'
+    | 'word_games'
     | 'reports'
     | 'materials'
     | 'tests'
@@ -213,7 +244,11 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
     '/src/assets/images/nairobi_market_visual_lesson_1794674778595.jpg'
   );
   const [matFileName, setMatFileName] = useState('visual_explanation_card.jpg');
+  const [matFile, setMatFile] = useState<File | null>(null);
+  const [matFileInputKey, setMatFileInputKey] = useState(0);
   const [matNotice, setMatNotice] = useState<string | null>(null);
+  const [matNoticeIsError, setMatNoticeIsError] = useState(false);
+  const [isPublishingMaterial, setIsPublishingMaterial] = useState(false);
 
   const [testCourseId, setTestCourseId] = useState(defaultCourseId);
   const [testTitle, setTestTitle] = useState('');
@@ -225,12 +260,157 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
   const [testNotice, setTestNotice] = useState<string | null>(null);
 
   const [audioNotes, setAudioNotes] = useState<Record<string, string>>({});
+  const [attendanceSessionId, setAttendanceSessionId] = useState('');
+  const [attendanceRoster, setAttendanceRoster] = useState<Record<string, unknown>[]>([]);
+  const [attendanceNotice, setAttendanceNotice] = useState('');
+  const [attendanceSaving, setAttendanceSaving] = useState(false);
+  const [makeupRequests, setMakeupRequests] = useState<Record<string, unknown>[]>([]);
+  const [makeupSessionByCredit, setMakeupSessionByCredit] = useState<Record<string, string>>({});
+  const [makeupBusyId, setMakeupBusyId] = useState<string | null>(null);
 
   const [newTutorName, setNewTutorName] = useState('');
   const [newTutorEmail, setNewTutorEmail] = useState('');
   const [newTutorPass, setNewTutorPass] = useState('');
   const [newTutorPin, setNewTutorPin] = useState('');
   const [adminNotice, setAdminNotice] = useState<string | null>(null);
+  const [credentialTargetUid, setCredentialTargetUid] = useState(currentUser?.uid || '');
+  const [adminCurrentPassword, setAdminCurrentPassword] = useState('');
+  const [adminCurrentPin, setAdminCurrentPin] = useState('');
+  const [replacementTutorPassword, setReplacementTutorPassword] = useState('');
+  const [generateReplacementPin, setGenerateReplacementPin] = useState(true);
+  const [credentialBusy, setCredentialBusy] = useState(false);
+  const [credentialNotice, setCredentialNotice] = useState('');
+  const [credentialNoticeIsError, setCredentialNoticeIsError] = useState(false);
+  const [credentialResult, setCredentialResult] = useState<{
+    targetUid: string;
+    targetName: string;
+    passwordChanged: boolean;
+    generatedPin?: string;
+  } | null>(null);
+  const [testAccessNotice, setTestAccessNotice] = useState('');
+  const [testAccessNoticeIsError, setTestAccessNoticeIsError] = useState(false);
+  const [testAccessBusyUid, setTestAccessBusyUid] = useState<string | null>(null);
+  const [wordGameCourseId, setWordGameCourseId] = useState(
+    courses.find((course) => course.audience === 'children')?.id || defaultCourseId
+  );
+  const [wordGameItems, setWordGameItems] = useState<TutorWordGameItem[]>([]);
+  const [wordGameLoading, setWordGameLoading] = useState(false);
+  const [wordGameTarget, setWordGameTarget] = useState('');
+  const [wordGameTranslation, setWordGameTranslation] = useState('');
+  const [wordGameClue, setWordGameClue] = useState('');
+  const [wordGameLangCode, setWordGameLangCode] = useState('sw-KE');
+  const [wordGameAudioId, setWordGameAudioId] = useState('');
+  const [wordGameNotice, setWordGameNotice] = useState('');
+  const [wordGameNoticeIsError, setWordGameNoticeIsError] = useState(false);
+  const [wordGameSaving, setWordGameSaving] = useState(false);
+  const [wordGameBusyId, setWordGameBusyId] = useState<string | null>(null);
+  const selectedAttendanceSession = liveSessions.find(
+    (session) => session.id === attendanceSessionId
+  );
+  const childrenCourses = courses.filter((course) => course.audience === 'children');
+
+  useEffect(() => {
+    const childrenCourse = courses.find((course) => course.audience === 'children');
+    if (
+      childrenCourse &&
+      !courses.some(
+        (course) => course.id === wordGameCourseId && course.audience === 'children'
+      )
+    ) {
+      setWordGameCourseId(childrenCourse.id);
+    }
+  }, [courses, wordGameCourseId]);
+
+  useEffect(() => {
+    if (section !== 'word_games' || !wordGameCourseId) return;
+    let active = true;
+    setWordGameItems([]);
+    setWordGameNotice('');
+    setWordGameNoticeIsError(false);
+    setWordGameLoading(true);
+    fetch(`/api/tutor/word-games?course_id=${encodeURIComponent(wordGameCourseId)}`)
+      .then(async (response) => {
+        if (!response.ok) {
+          const data = await response.json().catch(() => null);
+          throw new Error(data?.error || 'Unable to load course word-game items.');
+        }
+        return response.json();
+      })
+      .then((data) => {
+        if (active) setWordGameItems(Array.isArray(data.items) ? data.items : []);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setWordGameNotice(
+            error instanceof Error ? error.message : 'Unable to load course word-game items.'
+          );
+          setWordGameNoticeIsError(true);
+        }
+      })
+      .finally(() => {
+        if (active) setWordGameLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [section, wordGameCourseId]);
+
+  useEffect(() => {
+    if (section !== 'attendance') return;
+    let active = true;
+    setAttendanceNotice('');
+
+    fetch('/api/tutor/makeups')
+      .then(async (response) => {
+        if (!response.ok) {
+          const data = await response.json().catch(() => null);
+          throw new Error(data?.error || 'Unable to load make-up requests.');
+        }
+        return response.json();
+      })
+      .then((data) => {
+        if (active) setMakeupRequests(Array.isArray(data.requests) ? data.requests : []);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setAttendanceNotice(
+            error instanceof Error ? error.message : 'Unable to load make-up requests.'
+          );
+        }
+      });
+
+    if (!attendanceSessionId) {
+      setAttendanceRoster([]);
+      return () => {
+        active = false;
+      };
+    }
+
+    fetch(`/api/tutor/attendance?session_id=${encodeURIComponent(attendanceSessionId)}`)
+      .then(async (response) => {
+        if (!response.ok) {
+          const data = await response.json().catch(() => null);
+          throw new Error(data?.error || 'Unable to load the attendance roster.');
+        }
+        return response.json();
+      })
+      .then((data) => {
+        if (active) {
+          setAttendanceRoster(Array.isArray(data.students) ? data.students : []);
+        }
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setAttendanceNotice(
+            error instanceof Error ? error.message : 'Unable to load the attendance roster.'
+          );
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [attendanceSessionId, section]);
 
   if (!currentUser || currentUser.role !== 'tutor' || !currentUser.isAdmin) {
     return (
@@ -391,6 +571,74 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
     } catch {}
   };
 
+  const handleTestAccessToggle = async (uid: string) => {
+    setTestAccessBusyUid(uid);
+    setTestAccessNotice('');
+    setTestAccessNoticeIsError(false);
+    try {
+      const updatedUser = await onToggleTestAccess(uid);
+      setTestAccessNotice(
+        updatedUser.hasTestAccess
+          ? `Full-course test access enabled for ${updatedUser.fullName}. Ask the student to reload the app.`
+          : `Test access removed for ${updatedUser.fullName}.`
+      );
+    } catch (error) {
+      setTestAccessNotice(
+        error instanceof Error ? error.message : 'Unable to update student test access.'
+      );
+      setTestAccessNoticeIsError(true);
+    } finally {
+      setTestAccessBusyUid(null);
+    }
+  };
+
+  const handleTutorCredentialUpdate = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!credentialTargetUid) {
+      setCredentialNotice('Choose a tutor account to update.');
+      setCredentialNoticeIsError(true);
+      return;
+    }
+    if (!replacementTutorPassword && !generateReplacementPin) {
+      setCredentialNotice('Enter a new password or choose to generate a new security PIN.');
+      setCredentialNoticeIsError(true);
+      return;
+    }
+    if (replacementTutorPassword && replacementTutorPassword.length < 12) {
+      setCredentialNotice('A replacement password must contain at least 12 characters.');
+      setCredentialNoticeIsError(true);
+      return;
+    }
+
+    setCredentialBusy(true);
+    setCredentialNotice('');
+    setCredentialNoticeIsError(false);
+    setCredentialResult(null);
+    try {
+      const result = await onUpdateTutorCredentials({
+        targetUid: credentialTargetUid,
+        adminPassword: adminCurrentPassword,
+        adminPin: adminCurrentPin,
+        newPassword: replacementTutorPassword,
+        generatePin: generateReplacementPin,
+      });
+      setCredentialResult(result);
+      setCredentialNotice(
+        `Credentials updated for ${result.targetName}. Existing sessions for that account were signed out.`
+      );
+      setAdminCurrentPassword('');
+      setAdminCurrentPin('');
+      setReplacementTutorPassword('');
+    } catch (error) {
+      setCredentialNotice(
+        error instanceof Error ? error.message : 'Unable to update tutor credentials.'
+      );
+      setCredentialNoticeIsError(true);
+    } finally {
+      setCredentialBusy(false);
+    }
+  };
+
   const handleCreateLiveSession = (e: React.FormEvent) => {
     e.preventDefault();
     const course = resolveCourseForId(sessCourseId);
@@ -410,6 +658,155 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
     playAudioChime('success');
     setSessNotice(`Daily live session published for ${sessDate}.`);
     setTimeout(() => setSessNotice(null), 3500);
+  };
+
+  const handleSaveAttendance = async () => {
+    const records = attendanceRoster.map((student) => ({
+      enrollment_id: String(student.enrollment_id ?? ''),
+      status: String(student.attendance_status ?? ''),
+    }));
+    if (records.some((record) => !record.enrollment_id || !['present', 'absent'].includes(record.status))) {
+      setAttendanceNotice('Mark each student present or absent before saving attendance.');
+      return;
+    }
+
+    setAttendanceSaving(true);
+    setAttendanceNotice('');
+    try {
+      const response = await fetch('/api/tutor/attendance', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: attendanceSessionId, records }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data?.error || 'Unable to save class attendance.');
+      setAttendanceNotice('Attendance saved.');
+    } catch (error) {
+      setAttendanceNotice(
+        error instanceof Error ? error.message : 'Unable to save class attendance.'
+      );
+    } finally {
+      setAttendanceSaving(false);
+    }
+  };
+
+  const handleUpdateMakeup = async (
+    creditId: string,
+    action: 'schedule' | 'complete'
+  ) => {
+    setMakeupBusyId(creditId);
+    setAttendanceNotice('');
+    try {
+      const selectedSessionId = makeupSessionByCredit[creditId] || '';
+      const response = await fetch('/api/tutor/makeups/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          credit_id: creditId,
+          action,
+          makeup_session_id: selectedSessionId,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data?.error || 'Unable to update make-up request.');
+      setMakeupRequests((previous) =>
+        action === 'complete'
+          ? previous.filter((request) => String(request.credit_id) !== creditId)
+          : previous.map((request) =>
+              String(request.credit_id) === creditId
+                ? {
+                    ...request,
+                    makeup_status: 'scheduled',
+                    makeup_session_id: selectedSessionId,
+                  }
+                : request
+            )
+      );
+      setAttendanceNotice(
+        action === 'complete' ? 'Make-up credit marked used.' : 'Make-up class scheduled.'
+      );
+    } catch (error) {
+      setAttendanceNotice(
+        error instanceof Error ? error.message : 'Unable to update make-up request.'
+      );
+    } finally {
+      setMakeupBusyId(null);
+    }
+  };
+
+  const handlePublishWordGameItem = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const targetWord = wordGameTarget.trim();
+    const englishTranslation = wordGameTranslation.trim();
+    if (!wordGameCourseId || !targetWord || !englishTranslation || !wordGameLangCode.trim()) {
+      setWordGameNotice('Choose a children’s course and enter the word, meaning, and language code.');
+      setWordGameNoticeIsError(true);
+      return;
+    }
+
+    setWordGameSaving(true);
+    setWordGameNotice('');
+    setWordGameNoticeIsError(false);
+    try {
+      const response = await fetch('/api/tutor/word-games', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          course_id: wordGameCourseId,
+          target_word: targetWord,
+          english_translation: englishTranslation,
+          clue: wordGameClue.trim(),
+          lang_code: wordGameLangCode.trim(),
+          audio_material_id: wordGameAudioId || null,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data?.item) {
+        throw new Error(data?.error || 'Unable to add this word to the game.');
+      }
+      setWordGameItems((previous) => [...previous, data.item as TutorWordGameItem]);
+      setWordGameTarget('');
+      setWordGameTranslation('');
+      setWordGameClue('');
+      setWordGameAudioId('');
+      setWordGameNotice('Word added to this course’s children’s game.');
+      setWordGameNoticeIsError(false);
+    } catch (error) {
+      setWordGameNotice(
+        error instanceof Error ? error.message : 'Unable to add this word to the game.'
+      );
+      setWordGameNoticeIsError(true);
+    } finally {
+      setWordGameSaving(false);
+    }
+  };
+
+  const handleDeleteWordGameItem = async (itemId: string) => {
+    if (!window.confirm('Remove this word from the children’s course game?')) return;
+    setWordGameBusyId(itemId);
+    setWordGameNotice('');
+    setWordGameNoticeIsError(false);
+    try {
+      const response = await fetch('/api/tutor/word-games/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ item_id: itemId }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data?.error || 'Unable to remove the game word.');
+      setWordGameItems((previous) =>
+        previous.filter((item) => String(item.id) !== itemId)
+      );
+      setWordGameNotice('Word removed from the course game.');
+      setWordGameNoticeIsError(false);
+    } catch (error) {
+      setWordGameNotice(
+        error instanceof Error ? error.message : 'Unable to remove the game word.'
+      );
+      setWordGameNoticeIsError(true);
+    } finally {
+      setWordGameBusyId(null);
+    }
   };
 
   const openEmailComposer = (target: Enrollment | 'all_course') => {
@@ -481,10 +878,18 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
     setTimeout(() => setEmailSentBanner(null), 4000);
   };
 
-  const filteredTransactions = enrollments.filter((e) =>
-    reportDateFilter === 'all' ? true : e.enrolledAt.startsWith(reportDateFilter)
+  const filteredTransactions = enrollments.filter(
+    (e) =>
+      !e.isTestAccess &&
+      (reportDateFilter === 'all' || e.enrolledAt.startsWith(reportDateFilter))
   );
   const completedTx = filteredTransactions.filter((e) => e.paymentStatus === 'completed');
+  const gameAudioMaterials = materials.filter(
+    (material) =>
+      material.courseId === wordGameCourseId &&
+      material.materialType === 'audio' &&
+      Boolean(material.mediaUrl)
+  );
   const totalRevenueKes = completedTx.reduce((sum, e) => sum + Number(e.amountKes || 0), 0);
   const mpesaTotalKes = completedTx
     .filter((e) => e.paymentMethod === 'mpesa')
@@ -543,51 +948,91 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
     reader.readAsDataURL(file);
   };
 
+  const handleMaterialFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] ?? null;
+    setMatFile(file);
+    setMatFileName(file?.name ?? '');
+    setMatNotice(null);
+    setMatNoticeIsError(false);
+  };
+
   const handlePublishMaterial = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!matTitle.trim()) return;
-    const course = resolveCourseForId(matCourseId);
-    const finalFileName = matFileName.trim() || `${matType}_resource`;
-    const finalMediaUrl =
-      matType === 'audio'
-        ? matDesc.trim() || matTitle.trim()
-        : matUrl.trim() ||
-          '/public/assets/curriculum/LughaSmart_System_Design___Proposal.pdf';
-
-    onAddMaterial({
-      courseId: course.id,
-      languageName: course.languageName,
-      materialType: matType,
-      title: matTitle.trim(),
-      description: matDesc.trim() || `Shared for ${course.languageName} learners.`,
-      fileName: finalFileName,
-      mediaUrl: finalMediaUrl,
-      durationLabel: matType === 'audio' ? '08:30 min' : undefined,
-      tutorUid: currentUser.uid,
-      tutorName: currentUser.fullName,
-    });
-
-    if (matType === 'pdf') {
-      try {
-        await fetch('/api/tutor/curriculum/update-pdf', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            course_id: course.id,
-            pdf_name: finalFileName,
-            notes: matDesc.trim() || matTitle.trim(),
-          }),
-        });
-      } catch {}
+    if (!matTitle.trim()) {
+      setMatNotice('Enter a title for this resource.');
+      setMatNoticeIsError(true);
+      return;
+    }
+    if (matType !== 'image' && !matFile) {
+      setMatNotice(`Choose a ${matType === 'pdf' ? 'PDF' : 'audio'} file to upload.`);
+      setMatNoticeIsError(true);
+      return;
     }
 
-    setMatTitle('');
-    setMatDesc('');
-    playAudioChime('success');
-    setMatNotice(`Published ${matType.toUpperCase()} resource to enrolled students.`);
-    setTimeout(() => setMatNotice(null), 3500);
+    const course = resolveCourseForId(matCourseId);
+    const finalFileName = matFile?.name || matFileName.trim() || `${matType}_resource`;
+    const finalMediaUrl =
+      matType === 'image'
+        ? matUrl.trim() || '/public/assets/curriculum/LughaSmart_System_Design___Proposal.pdf'
+        : '';
+
+    setIsPublishingMaterial(true);
+    setMatNotice(null);
+    setMatNoticeIsError(false);
+    try {
+      await onAddMaterial(
+        {
+          courseId: course.id,
+          languageName: course.languageName,
+          materialType: matType,
+          title: matTitle.trim(),
+          description: matDesc.trim() || `Shared for ${course.languageName} learners.`,
+          fileName: finalFileName,
+          mediaUrl: finalMediaUrl,
+          tutorUid: currentUser.uid,
+          tutorName: currentUser.fullName,
+        },
+        matFile ?? undefined
+      );
+
+      let successMessage = `Published ${matType.toUpperCase()} resource to enrolled students.`;
+      if (matType === 'pdf') {
+        try {
+          const response = await fetch('/api/tutor/curriculum/update-pdf', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              course_id: course.id,
+              pdf_name: finalFileName,
+              notes: matDesc.trim() || matTitle.trim(),
+            }),
+          });
+          if (!response.ok) {
+            successMessage += ' The course PDF title could not be updated.';
+          }
+        } catch {
+          successMessage += ' The course PDF title could not be updated.';
+        }
+      }
+
+      setMatTitle('');
+      setMatDesc('');
+      setMatFile(null);
+      setMatFileInputKey((key) => key + 1);
+      setMatFileName(matType === 'image' ? 'visual_explanation_card.jpg' : '');
+      playAudioChime('success');
+      setMatNotice(successMessage);
+      setTimeout(() => setMatNotice(null), 5000);
+    } catch (error) {
+      setMatNoticeIsError(true);
+      setMatNotice(
+        error instanceof Error ? error.message : 'The resource could not be uploaded.'
+      );
+    } finally {
+      setIsPublishingMaterial(false);
+    }
   };
 
   const handlePublishTest = (e: React.FormEvent) => {
@@ -682,6 +1127,8 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
           { id: 'students', label: 'Enrolled Students & Email', icon: Users },
           { id: 'courses', label: `Courses (${courses.length})`, icon: BookOpen },
           { id: 'live_schedule', label: 'Daily Live Sessions', icon: Calendar },
+          { id: 'attendance', label: 'Attendance & Make-ups', icon: Check },
+          { id: 'word_games', label: 'Children’s Word Games', icon: Gamepad2 },
           { id: 'reports', label: 'Daily Transaction Reports', icon: Receipt },
           { id: 'materials', label: 'Share Images, PDFs & Audio', icon: ImageIcon },
           { id: 'tests', label: 'Create & Share Tests', icon: ClipboardPlus },
@@ -1079,6 +1526,11 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
                         <td className="py-4 px-4">
                           <div className="font-semibold text-[#18181B]">{studentName}</div>
                           <div className="font-mono text-[11px] text-[#52525B]">{studentEmail}</div>
+                          {enr.isTestAccess && (
+                            <div className="text-[10px] font-bold uppercase text-amber-700">
+                              Test account · no payment
+                            </div>
+                          )}
                           <div className="text-[11px] text-[#71717A]">
                             {enr.isReadyForClass ? 'Ready in live queue' : 'Offline'}
                           </div>
@@ -1090,13 +1542,19 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
                           </div>
                         </td>
                         <td className="py-4 px-4">
-                          <div className="font-semibold text-[#0F6B4B]">
-                            {enr.planType === 'monthly_pass' ? 'Monthly Unlimited' : 'Per-Session'}
-                          </div>
-                          <div className="font-mono text-[11px] text-[#52525B] tabular-nums">
-                            {enr.paymentMethod.toUpperCase()} · KES{' '}
-                            {Number(enr.amountKes || 0).toLocaleString()}
-                          </div>
+                          {enr.isTestAccess ? (
+                            <div className="font-semibold text-amber-700">TEST ACCESS · not billed</div>
+                          ) : (
+                            <>
+                              <div className="font-semibold text-[#0F6B4B]">
+                                {enr.planType === 'monthly_pass' ? '30-Day Course Pass' : 'Per-Session'}
+                              </div>
+                              <div className="font-mono text-[11px] text-[#52525B] tabular-nums">
+                                {enr.paymentMethod.toUpperCase()} · KES{' '}
+                                {Number(enr.amountKes || 0).toLocaleString()}
+                              </div>
+                            </>
+                          )}
                         </td>
                         <td className="py-4 px-4 font-mono tabular-nums">
                           <span className="font-semibold text-[#18181B]">
@@ -1126,7 +1584,11 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
                             <Video className="w-3.5 h-3.5" />
                             <span>Jitsi</span>
                           </a>
-                          {enr.paymentStatus === 'completed' ? (
+                          {enr.isTestAccess ? (
+                            <span className="text-[10px] text-amber-700 font-semibold">
+                              Manage in Admin &amp; Security
+                            </span>
+                          ) : enr.paymentStatus === 'completed' ? (
                             <button
                               onClick={() => handleVerifyEnrollmentAction(enr.id, 'revoked')}
                               title="Revoke access"
@@ -1382,6 +1844,7 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
                       <option value="scheduled">Scheduled</option>
                       <option value="live_now">Live Now</option>
                       <option value="completed">Completed</option>
+                      <option value="cancelled">Cancelled — reschedule</option>
                     </select>
                     <a
                       href={sess.jitsiRoomUrl}
@@ -1396,6 +1859,429 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
               );
             })}
           </div>
+        </div>
+      )}
+
+      {section === 'attendance' && (
+        <div className="space-y-6">
+          <section className="bg-white border border-[#E5E3DC] rounded-2xl p-6 space-y-4">
+            <div>
+              <h2 className="font-display text-xl font-semibold text-[#18181B]">
+                Record class attendance
+              </h2>
+              <p className="text-sm text-[#52525B] mt-1">
+                Mark each active student present or absent after class. The student readiness
+                toggle is not an attendance record.
+              </p>
+            </div>
+            {attendanceNotice && (
+              <p role="status" className="text-sm text-[#0F6B4B]">
+                {attendanceNotice}
+              </p>
+            )}
+            <div>
+              <label className="block text-xs font-medium text-[#3F3F46] mb-1">
+                Class session
+              </label>
+              <select
+                value={attendanceSessionId}
+                onChange={(event) => setAttendanceSessionId(event.target.value)}
+                className="w-full sm:max-w-xl px-3 py-2.5 rounded-xl border border-[#D4D4D8] bg-white"
+              >
+                <option value="">Select a scheduled session</option>
+                {liveSessions.map((session) => (
+                  <option key={session.id} value={session.id}>
+                    {session.sessionDate} · {session.languageName} · {session.topic}
+                    {session.status === 'cancelled' ? ' (cancelled)' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {attendanceSessionId && (
+              <>
+                {selectedAttendanceSession?.status === 'cancelled' ? (
+                  <p className="text-sm text-[#B45309]">
+                    This class was cancelled. Reschedule it separately; no attendance or make-up
+                    credit is recorded for the cancellation.
+                  </p>
+                ) : selectedAttendanceSession?.status !== 'completed' ? (
+                  <p className="text-sm text-[#71717A]">
+                    Mark the session completed before recording attendance.
+                  </p>
+                ) : null}
+                {attendanceRoster.length === 0 ? (
+                  <p className="text-sm text-[#71717A]">
+                    No active enrolled students were found for this course.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead>
+                        <tr className="border-b border-[#E5E3DC] text-[#71717A]">
+                          <th className="py-2 pr-4">Student</th>
+                          <th className="py-2 pr-4">Email</th>
+                          <th className="py-2">Attendance</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E5E3DC]">
+                        {attendanceRoster.map((student) => (
+                          <tr key={String(student.enrollment_id)}>
+                            <td className="py-3 pr-4 font-medium">
+                              {String(student.student_name)}
+                              {Boolean(student.is_test_access) && (
+                                <span className="block text-[10px] uppercase text-amber-700 font-bold">
+                                  Test account · no payment
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-3 pr-4 text-[#71717A]">
+                              {String(student.student_email)}
+                            </td>
+                            <td className="py-3">
+                              <select
+                                value={String(student.attendance_status)}
+                                disabled={selectedAttendanceSession?.status !== 'completed'}
+                                onChange={(event) =>
+                                  setAttendanceRoster((previous) =>
+                                    previous.map((entry) =>
+                                      entry.enrollment_id === student.enrollment_id
+                                        ? {
+                                            ...entry,
+                                            attendance_status: event.target.value,
+                                          }
+                                        : entry
+                                    )
+                                  )
+                                }
+                                className="px-3 py-2 rounded-lg border border-[#D4D4D8] bg-white"
+                              >
+                                <option value="unmarked">Choose status</option>
+                                <option value="present">Present</option>
+                                <option value="absent">Absent</option>
+                              </select>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  disabled={
+                    attendanceSaving ||
+                    attendanceRoster.length === 0 ||
+                    selectedAttendanceSession?.status !== 'completed'
+                  }
+                  onClick={() => void handleSaveAttendance()}
+                  className="px-4 py-2.5 bg-[#0F6B4B] text-white text-sm font-semibold rounded-xl disabled:opacity-50"
+                >
+                  {attendanceSaving ? 'Saving…' : 'Save attendance'}
+                </button>
+              </>
+            )}
+          </section>
+
+          <section className="bg-white border border-[#E5E3DC] rounded-2xl p-6 space-y-4">
+            <div>
+              <h2 className="font-display text-xl font-semibold text-[#18181B]">
+                Monthly make-up requests
+              </h2>
+              <p className="text-sm text-[#52525B] mt-1">
+                Each paid 30-day course period includes one make-up for an absence. A tutor
+                cancellation is rescheduled separately and does not use this credit.
+              </p>
+            </div>
+            {makeupRequests.length === 0 ? (
+              <p className="text-sm text-[#71717A]">No open make-up requests.</p>
+            ) : (
+              <div className="space-y-4">
+                {makeupRequests.map((request) => {
+                  const creditId = String(request.credit_id);
+                  const courseId = String(request.course_id);
+                  const existingMakeupSessionId = String(
+                    request.makeup_session_id ?? ''
+                  );
+                  const options = liveSessions.filter(
+                    (session) =>
+                      session.courseId === courseId &&
+                      ((session.status === 'scheduled' && session.sessionDate >= todayStr) ||
+                        (session.id === existingMakeupSessionId &&
+                          session.status === 'completed'))
+                  );
+                  const selectedId =
+                    makeupSessionByCredit[creditId] ??
+                    existingMakeupSessionId;
+                  const selectedSession = options.find((session) => session.id === selectedId);
+                  return (
+                    <div
+                      key={creditId}
+                      className="border-t border-[#E5E3DC] pt-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                    >
+                      <div className="text-sm">
+                        <p className="font-semibold text-[#18181B]">
+                          {String(request.student_name)} · {String(request.course_title)}
+                        </p>
+                        <p className="text-[#52525B]">
+                          Missed: {String(request.missed_topic)} ({String(request.missed_date)})
+                        </p>
+                        {request.makeup_status === 'scheduled' && (
+                          <p className="text-[#0F6B4B] mt-1">
+                            Scheduled: {String(request.makeup_topic)} ({String(request.makeup_date)})
+                          </p>
+                        )}
+                      </div>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <select
+                          value={selectedId}
+                          onChange={(event) =>
+                            setMakeupSessionByCredit((previous) => ({
+                              ...previous,
+                              [creditId]: event.target.value,
+                            }))
+                          }
+                          className="px-3 py-2 rounded-lg border border-[#D4D4D8] bg-white text-sm"
+                        >
+                          <option value="">Choose same-course class</option>
+                          {options.map((session) => (
+                            <option key={session.id} value={session.id}>
+                              {session.sessionDate} · {session.topic}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={!selectedId || makeupBusyId === creditId}
+                          onClick={() => void handleUpdateMakeup(creditId, 'schedule')}
+                          className="px-3 py-2 bg-[#0F6B4B] text-white text-xs font-semibold rounded-lg disabled:opacity-50"
+                        >
+                          Schedule
+                        </button>
+                        {request.makeup_status === 'scheduled' && (
+                          <button
+                            type="button"
+                            disabled={
+                              selectedSession?.status !== 'completed' ||
+                              makeupBusyId === creditId
+                            }
+                            onClick={() => void handleUpdateMakeup(creditId, 'complete')}
+                            className="px-3 py-2 border border-[#0F6B4B] text-[#0F6B4B] text-xs font-semibold rounded-lg disabled:opacity-50"
+                          >
+                            Mark used
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {section === 'word_games' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+          <form
+            onSubmit={handlePublishWordGameItem}
+            className="lg:col-span-5 bg-white border border-[#E5E3DC] rounded-2xl p-6 space-y-4 text-xs h-fit"
+          >
+            <div>
+              <h2 className="font-display text-xl font-semibold text-[#18181B]">
+                Build a Children’s Word Game
+              </h2>
+              <p className="mt-1 text-[#52525B]">
+                Add a word and its English meaning. An audio recording is optional; without one,
+                the game uses the device’s speech voice.
+              </p>
+            </div>
+
+            {wordGameNotice && (
+              <div
+                role={wordGameNoticeIsError ? 'alert' : 'status'}
+                className={`p-3 rounded-xl border font-semibold ${
+                  wordGameNoticeIsError
+                    ? 'bg-red-50 border-red-200 text-red-700'
+                    : 'bg-[#0F6B4B]/10 border-[#0F6B4B]/30 text-[#0F6B4B]'
+                }`}
+              >
+                {wordGameNotice}
+              </div>
+            )}
+
+            <div>
+              <label className="block font-medium text-[#3F3F46] mb-1">Children’s Course</label>
+              <select
+                value={wordGameCourseId}
+                onChange={(event) => {
+                  setWordGameCourseId(event.target.value);
+                  setWordGameAudioId('');
+                }}
+                disabled={childrenCourses.length === 0}
+                className="w-full px-3 py-2.5 rounded-xl border border-[#D4D4D8] bg-white"
+              >
+                {childrenCourses.map((course) => (
+                  <option key={course.id} value={course.id}>
+                    {course.languageName} — {course.title}
+                  </option>
+                ))}
+              </select>
+              {childrenCourses.length === 0 && (
+                <p className="mt-1 text-amber-700">Create a children’s course before adding game words.</p>
+              )}
+            </div>
+
+            <div>
+              <label className="block font-medium text-[#3F3F46] mb-1">Word in the target language</label>
+              <input
+                value={wordGameTarget}
+                onChange={(event) => setWordGameTarget(event.target.value)}
+                maxLength={120}
+                required
+                className="w-full px-3 py-2.5 rounded-xl border border-[#D4D4D8]"
+                placeholder="e.g. Simba"
+              />
+            </div>
+
+            <div>
+              <label className="block font-medium text-[#3F3F46] mb-1">English meaning</label>
+              <input
+                value={wordGameTranslation}
+                onChange={(event) => setWordGameTranslation(event.target.value)}
+                maxLength={120}
+                required
+                className="w-full px-3 py-2.5 rounded-xl border border-[#D4D4D8]"
+                placeholder="e.g. Lion"
+              />
+            </div>
+
+            <div>
+              <label className="block font-medium text-[#3F3F46] mb-1">Clue (optional)</label>
+              <input
+                value={wordGameClue}
+                onChange={(event) => setWordGameClue(event.target.value)}
+                maxLength={240}
+                className="w-full px-3 py-2.5 rounded-xl border border-[#D4D4D8]"
+                placeholder="e.g. King of the savanna"
+              />
+            </div>
+
+            <div>
+              <label className="block font-medium text-[#3F3F46] mb-1">Pronunciation language code</label>
+              <input
+                value={wordGameLangCode}
+                onChange={(event) => setWordGameLangCode(event.target.value)}
+                maxLength={20}
+                required
+                className="w-full px-3 py-2.5 rounded-xl border border-[#D4D4D8]"
+                placeholder="e.g. sw-KE, fr-FR, zh-CN"
+              />
+            </div>
+
+            <div>
+              <label className="block font-medium text-[#3F3F46] mb-1">
+                Tutor pronunciation recording (optional)
+              </label>
+              <select
+                value={wordGameAudioId}
+                onChange={(event) => setWordGameAudioId(event.target.value)}
+                disabled={childrenCourses.length === 0}
+                className="w-full px-3 py-2.5 rounded-xl border border-[#D4D4D8] bg-white"
+              >
+                <option value="">Use device speech voice</option>
+                {gameAudioMaterials.map((material) => (
+                  <option key={material.id} value={material.id}>
+                    {material.title} — {material.fileName}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => {
+                  setMatCourseId(wordGameCourseId);
+                  setMatType('audio');
+                  setMatFile(null);
+                  setMatTitle('');
+                  setMatDesc('');
+                  setSection('materials');
+                }}
+                disabled={childrenCourses.length === 0 || !wordGameCourseId}
+                className="mt-2 text-[#0F6B4B] font-semibold underline disabled:opacity-50"
+              >
+                Upload a course audio recording
+              </button>
+              <p className="mt-1 text-[11px] text-[#71717A]">
+                Upload the audio under Share Images, PDFs & Audio, then select it here.
+              </p>
+            </div>
+
+            <button
+              type="submit"
+              disabled={
+                wordGameSaving || childrenCourses.length === 0 || wordGameItems.length >= 30
+              }
+              className="w-full py-2.5 bg-[#0F6B4B] hover:bg-[#0B533A] text-white font-semibold rounded-xl disabled:opacity-50"
+            >
+              {wordGameSaving
+                ? 'Adding word…'
+                : wordGameItems.length >= 30
+                  ? 'Course word limit reached'
+                  : 'Add word to course game'}
+            </button>
+          </form>
+
+          <section className="lg:col-span-7 bg-white border border-[#E5E3DC] rounded-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-xl font-semibold text-[#18181B]">
+                  Course Game Words
+                </h2>
+                <p className="text-xs text-[#52525B] mt-1">
+                  Students with active access to this children’s course can play these words.
+                </p>
+              </div>
+              <span className="text-xs text-[#71717A]">{wordGameItems.length}/30 words</span>
+            </div>
+
+            {wordGameLoading ? (
+              <div className="rounded-xl border border-dashed border-[#D4D4D8] p-6 text-center text-sm text-[#71717A]">
+                Loading course game words…
+              </div>
+            ) : wordGameItems.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-[#D4D4D8] p-6 text-center text-sm text-[#71717A]">
+                No custom words yet. Add the first word using the form.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {wordGameItems.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-start justify-between gap-4 rounded-xl border border-[#E5E3DC] p-4"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-sm text-[#18181B]">
+                        {item.target_word} <span className="text-[#71717A]">→</span>{' '}
+                        {item.english_translation}
+                      </div>
+                      {item.clue && <p className="text-xs text-[#52525B] mt-1">{item.clue}</p>}
+                      <p className="text-[11px] text-[#71717A] mt-1">
+                        {item.lang_code} · {item.audio_title || 'Device speech voice'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteWordGameItem(item.id)}
+                      disabled={wordGameBusyId === item.id}
+                      aria-label={`Remove ${item.target_word}`}
+                      className="shrink-0 p-2 text-red-600 hover:bg-red-50 rounded-lg disabled:opacity-50"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
         </div>
       )}
 
@@ -1538,7 +2424,13 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
             </h2>
 
             {matNotice && (
-              <div className="p-3 rounded-xl bg-[#0F6B4B]/10 border border-[#0F6B4B]/30 text-[#0F6B4B] font-semibold">
+              <div
+                className={`p-3 rounded-xl border font-semibold ${
+                  matNoticeIsError
+                    ? 'bg-red-50 border-red-200 text-red-700'
+                    : 'bg-[#0F6B4B]/10 border-[#0F6B4B]/30 text-[#0F6B4B]'
+                }`}
+              >
                 {matNotice}
               </div>
             )}
@@ -1550,7 +2442,10 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
                   <button
                     key={t}
                     type="button"
-                    onClick={() => setMatType(t)}
+                    onClick={() => {
+                      setMatType(t);
+                      setMatFile(null);
+                    }}
                     className={`py-2 rounded-lg border font-semibold uppercase cursor-pointer ${
                       matType === t
                         ? 'border-[#0F6B4B] bg-[#0F6B4B]/5 text-[#0F6B4B]'
@@ -1595,6 +2490,7 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
                   Upload Image from Computer (or keep default)
                 </label>
                 <input
+                  key={matFileInputKey}
                   type="file"
                   accept="image/*"
                   onChange={handleImageFileSelect}
@@ -1603,25 +2499,54 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
               </div>
             )}
 
+            {matType !== 'image' && (
+              <div>
+                <label className="block font-medium text-[#3F3F46] mb-1">
+                  Upload {matType === 'pdf' ? 'PDF' : 'Audio'} File
+                </label>
+                <input
+                  type="file"
+                  required
+                  accept={
+                    matType === 'pdf'
+                      ? 'application/pdf,.pdf'
+                      : 'audio/*,.mp3,.wav,.ogg,.m4a'
+                  }
+                  onChange={handleMaterialFileSelect}
+                  className="w-full text-xs text-[#52525B]"
+                />
+                {matFile && (
+                  <p className="mt-1 text-[11px] text-[#52525B]">
+                    Selected: {matFile.name}
+                  </p>
+                )}
+              </div>
+            )}
+
             <div>
               <label className="block font-medium text-[#3F3F46] mb-1">
-                {matType === 'audio' ? 'Spoken Script / Audio Notes' : 'Explanation / Description'}
+                {matType === 'audio' ? 'Audio Description / Words Covered' : 'Explanation / Description'}
               </label>
               <textarea
                 rows={3}
                 value={matDesc}
                 onChange={(e) => setMatDesc(e.target.value)}
-                placeholder="Explain what students will learn from this resource..."
+                placeholder={
+                  matType === 'audio'
+                    ? 'Describe the words or pronunciation covered in this recording...'
+                    : 'Explain what students will learn from this resource...'
+                }
                 className="w-full px-3 py-2.5 rounded-xl border border-[#D4D4D8]"
               />
             </div>
 
             <button
               type="submit"
-              className="w-full py-2.5 bg-[#0F6B4B] hover:bg-[#0B533A] text-white font-semibold rounded-xl flex items-center justify-center gap-2 cursor-pointer"
+              disabled={isPublishingMaterial}
+              className="w-full py-2.5 bg-[#0F6B4B] hover:bg-[#0B533A] text-white font-semibold rounded-xl flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
             >
               <FileUp className="w-4 h-4" />
-              <span>Share with Students</span>
+              <span>{isPublishingMaterial ? 'Uploading...' : 'Share with Students'}</span>
             </button>
           </form>
 
@@ -1777,7 +2702,8 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
                   return (
                     <div key={wg.id} className="flex justify-between text-[#3F3F46]">
                       <span>
-                        {student?.fullName || wg.studentName} · {wg.languageName}
+                        {student?.fullName || wg.studentName} · {wg.courseTitle || wg.languageName}
+                        {' · '}{wg.pairsMatched} pairs · {wg.playedAt}
                       </span>
                       <span className="font-mono font-semibold tabular-nums">{wg.score} pts</span>
                     </div>
@@ -1983,7 +2909,27 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
                 <p className="text-xs text-[#52525B]">
                   Suspend or restore student accounts to immediately block unauthorized or suspicious logins.
                 </p>
+                <p className="text-xs text-[#52525B] mt-1">
+                  Register a student normally, then grant test access here. Confirm you have the
+                  correct account; signup email ownership is not verified automatically. Only one
+                  test account can be active. It unlocks all current adult and children’s courses,
+                  including live links, without payment; it is excluded from financial reports and
+                  can be removed here after testing.
+                </p>
               </div>
+
+              {testAccessNotice && (
+                <div
+                  role={testAccessNoticeIsError ? 'alert' : 'status'}
+                  className={`p-3 rounded-xl border text-xs font-semibold ${
+                    testAccessNoticeIsError
+                      ? 'bg-red-50 border-red-200 text-red-700'
+                      : 'bg-[#0F6B4B]/10 border-[#0F6B4B]/30 text-[#0F6B4B]'
+                  }`}
+                >
+                  {testAccessNotice}
+                </div>
+              )}
 
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
@@ -1992,6 +2938,7 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
                       <th className="py-2.5 px-3 font-semibold">User</th>
                       <th className="py-2.5 px-3 font-semibold">Role</th>
                       <th className="py-2.5 px-3 font-semibold">Status</th>
+                      <th className="py-2.5 px-3 font-semibold">Course Test Access</th>
                       <th className="py-2.5 px-3 font-semibold text-right">Admin Control</th>
                     </tr>
                   </thead>
@@ -2014,6 +2961,44 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
                             <span className="text-red-600 font-semibold">Suspended</span>
                           ) : (
                             <span className="text-[#0F6B4B] font-semibold">Active</span>
+                          )}
+                        </td>
+                        <td className="py-3 px-3">
+                          {u.role === 'student' ? (
+                            <div className="flex flex-col items-start gap-1">
+                              {u.hasTestAccess && (
+                                <span className="text-[10px] uppercase tracking-wide text-amber-700 font-bold">
+                                  Enabled · all courses
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                disabled={testAccessBusyUid === u.uid}
+                                onClick={() => {
+                                  const action = u.hasTestAccess ? 'remove' : 'grant';
+                                  const prompt =
+                                    action === 'grant'
+                                      ? `Grant ${u.fullName} free access to all current adult and children’s courses, including live class links?`
+                                      : `Remove all test-course access for ${u.fullName}?`;
+                                  if (window.confirm(prompt)) {
+                                    void handleTestAccessToggle(u.uid);
+                                  }
+                                }}
+                                className={`px-3 py-1.5 rounded-lg border text-[11px] font-semibold disabled:opacity-50 ${
+                                  u.hasTestAccess
+                                    ? 'border-amber-300 text-amber-800 hover:bg-amber-50'
+                                    : 'border-[#0F6B4B]/40 text-[#0F6B4B] hover:bg-[#0F6B4B]/5'
+                                }`}
+                              >
+                                {testAccessBusyUid === u.uid
+                                  ? 'Updating…'
+                                  : u.hasTestAccess
+                                    ? 'Remove test access'
+                                    : 'Grant test access'}
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-[11px] text-[#71717A]">Not applicable</span>
                           )}
                         </td>
                         <td className="py-3 px-3 text-right">
@@ -2039,6 +3024,144 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
               </div>
             </div>
           </div>
+
+          <form
+            onSubmit={handleTutorCredentialUpdate}
+            className="bg-white border border-[#E5E3DC] rounded-2xl p-6 space-y-4"
+          >
+            <div>
+              <h2 className="font-display text-xl font-semibold text-[#18181B]">
+                Tutor Password &amp; Security PIN
+              </h2>
+              <p className="text-xs text-[#52525B] mt-1">
+                Reset your own or another tutor’s credentials. Your current password and PIN are
+                required to authorize the change. Existing sessions for the selected account will
+                be signed out.
+              </p>
+            </div>
+
+            {credentialNotice && (
+              <div
+                role={credentialNoticeIsError ? 'alert' : 'status'}
+                className={`p-3 rounded-xl border text-xs font-semibold ${
+                  credentialNoticeIsError
+                    ? 'bg-red-50 border-red-200 text-red-700'
+                    : 'bg-[#0F6B4B]/10 border-[#0F6B4B]/30 text-[#0F6B4B]'
+                }`}
+              >
+                {credentialNotice}
+              </div>
+            )}
+
+            {credentialResult?.generatedPin && (
+              <div className="p-4 rounded-xl border border-amber-300 bg-amber-50">
+                <p className="text-xs font-semibold text-amber-900">
+                  New six-digit PIN for {credentialResult.targetName}
+                </p>
+                <p className="mt-2 font-mono text-2xl font-bold tracking-[0.3em] text-amber-950">
+                  {credentialResult.generatedPin}
+                </p>
+                <p className="mt-2 text-xs text-amber-900">
+                  Copy it now and share it securely. It is shown only in this response and is never
+                  stored in plaintext.
+                </p>
+              </div>
+            )}
+
+            {credentialResult?.targetUid === currentUser.uid && (
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="px-4 py-2 bg-[#18181B] text-white rounded-lg text-xs font-semibold"
+              >
+                Reload and sign in with the updated credentials
+              </button>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-[#3F3F46] mb-1">
+                  Tutor account
+                </label>
+                <select
+                  value={credentialTargetUid}
+                  onChange={(event) => {
+                    setCredentialTargetUid(event.target.value);
+                    setCredentialResult(null);
+                    setCredentialNotice('');
+                  }}
+                  className="w-full px-3 py-2.5 rounded-xl border border-[#D4D4D8] bg-white"
+                >
+                  {[currentUser, ...users.filter((user) => user.role === 'tutor' && user.uid !== currentUser.uid)].map(
+                    (tutor) => (
+                      <option key={tutor.uid} value={tutor.uid}>
+                        {tutor.fullName} · {tutor.email}
+                      </option>
+                    )
+                  )}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#3F3F46] mb-1">
+                  Replacement password (optional, 12+ characters)
+                </label>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  minLength={12}
+                  maxLength={1024}
+                  value={replacementTutorPassword}
+                  onChange={(event) => setReplacementTutorPassword(event.target.value)}
+                  className="w-full px-3 py-2.5 rounded-xl border border-[#D4D4D8]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#3F3F46] mb-1">
+                  Your current administrator password
+                </label>
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={adminCurrentPassword}
+                  onChange={(event) => setAdminCurrentPassword(event.target.value)}
+                  className="w-full px-3 py-2.5 rounded-xl border border-[#D4D4D8]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[#3F3F46] mb-1">
+                  Your current security PIN
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  required
+                  value={adminCurrentPin}
+                  onChange={(event) => setAdminCurrentPin(event.target.value)}
+                  className="w-full px-3 py-2.5 rounded-xl border border-[#D4D4D8]"
+                />
+              </div>
+            </div>
+
+            <label className="flex items-start gap-2 text-xs text-[#3F3F46]">
+              <input
+                type="checkbox"
+                checked={generateReplacementPin}
+                onChange={(event) => setGenerateReplacementPin(event.target.checked)}
+                className="mt-0.5"
+              />
+              <span>Generate a new random six-digit security PIN and display it once.</span>
+            </label>
+
+            <button
+              type="submit"
+              disabled={credentialBusy}
+              className="px-4 py-2.5 bg-[#0F6B4B] hover:bg-[#0B533A] text-white rounded-xl text-xs font-semibold disabled:opacity-50"
+            >
+              {credentialBusy ? 'Updating credentials…' : 'Update tutor credentials'}
+            </button>
+          </form>
 
           <div className="bg-white border border-[#E5E3DC] rounded-2xl p-6 space-y-4">
             <div className="flex items-center justify-between">
