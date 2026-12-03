@@ -15,6 +15,10 @@
 
 The Node gateway and Python API use the PostgreSQL database configured by `LUGHA_DATABASE_URL`. Apply `schema.sql` to that database before starting the API; startup verifies the canonical tables and does not create the old legacy schema. Django uses `DATABASE_URL` and can use a separate database. The old `backend/lughasmart.db` remains a backup; its legacy schema is incompatible with `schema.sql`, so the SQLite importer intentionally refuses to copy it rather than risk partial or misleading records.
 
+## Initial Admin Provisioning
+
+The API does not create an administrator automatically at startup. After applying `schema.sql`, set `SEED_TUTOR_NAME`, `SEED_TUTOR_EMAIL`, `SEED_TUTOR_PASSWORD` (16+ characters), and a non-default six-digit `SEED_TUTOR_PIN` in the deployment environment, then run `python -m backend.bootstrap_admin` once against the same `LUGHA_DATABASE_URL` used by the API. The command creates a tutor administrator only if no tutor administrator exists and the email is unused; it stores password and PIN hashes. It refuses to modify an existing account. On Render, run it from the service shell after deployment, and do not paste secret values into chat or logs.
+
 ## Production Node Install
 
 Build while development dependencies are installed, then keep only runtime dependencies on the production host:
