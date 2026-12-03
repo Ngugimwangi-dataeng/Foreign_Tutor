@@ -237,6 +237,7 @@ def paystack_request(endpoint: str, payload: dict | None = None) -> dict:
             "Authorization": f"Bearer {secret_key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "User-Agent": "LughaSmart/1.0 (+https://foreign-tutor.onrender.com/)",
         },
         method="POST" if payload is not None else "GET",
     )
@@ -258,7 +259,6 @@ def paystack_request(endpoint: str, payload: dict | None = None) -> dict:
     if not isinstance(response_json, dict):
         raise PaystackRequestError("Paystack returned an invalid response.")
     return response_json
-
 
 def database_name() -> str:
     database_url = os.environ.get("LUGHA_DATABASE_URL")
@@ -728,9 +728,17 @@ class LughaHandler(BaseHTTPRequestHandler):
                 conn.close()
 
         try:
-            response_json = paystack_request(
-                f"transaction/verify/{quote(reference, safe='')}"
-            )
+                request = URLRequest(
+        f"https://api.paystack.co/{endpoint.lstrip('/')}",
+        data=data,
+        headers={
+            "Authorization": f"Bearer {secret_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "LughaSmart/1.0 (+https://foreign-tutor.onrender.com/)",
+        },
+        method="POST" if payload is not None else "GET",
+    )
         except PaystackRequestError as error:
             self._send_json({"error": str(error)}, status=502)
             return
