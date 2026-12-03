@@ -15,7 +15,7 @@ export const TutorAdminGate: React.FC<TutorAdminGateProps> = ({
   onBackToLanding,
   onLogout,
 }) => {
-  const [email, setEmail] = useState('amina.wambui@lughasmart.ac.ke');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [pin, setPin] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -128,7 +128,7 @@ export const TutorAdminGate: React.FC<TutorAdminGateProps> = ({
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 required
-                placeholder="amina.wambui@lughasmart.ac.ke"
+                placeholder="Enter administrator email"
                 className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-[#D4D4D8] text-[#18181B]"
               />
             </div>
