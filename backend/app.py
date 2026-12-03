@@ -243,7 +243,12 @@ def paystack_request(endpoint: str, payload: dict | None = None) -> dict:
     try:
         with urlopen(request, timeout=20) as response:
             response_body = response.read()
-    except (HTTPError, URLError, TimeoutError) as error:
+    except HTTPError as error:
+        body = error.read().decode("utf-8", errors="replace")
+        print(f"PAYSTACK HTTP {error.code}: {body}", flush=True)
+        raise PaystackRequestError("Paystack could not be reached. Please try again.") from error
+    except (URLError, TimeoutError) as error:
+        print(f"PAYSTACK NETWORK ERROR: {error}", flush=True)
         raise PaystackRequestError("Paystack could not be reached. Please try again.") from error
 
     try:
