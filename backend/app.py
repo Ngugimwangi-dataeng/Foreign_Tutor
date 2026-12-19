@@ -728,17 +728,7 @@ class LughaHandler(BaseHTTPRequestHandler):
                 conn.close()
 
         try:
-                request = URLRequest(
-        f"https://api.paystack.co/{endpoint.lstrip('/')}",
-        data=data,
-        headers={
-            "Authorization": f"Bearer {secret_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": "LughaSmart/1.0 (+https://foreign-tutor.onrender.com/)",
-        },
-        method="POST" if payload is not None else "GET",
-    )
+            response_json = paystack_request(f"transaction/verify/{reference}")
         except PaystackRequestError as error:
             self._send_json({"error": str(error)}, status=502)
             return

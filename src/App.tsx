@@ -97,6 +97,16 @@ function isTutorAdminUrl(): boolean {
   );
 }
 
+function clearTutorAdminRoute(): void {
+  if (typeof window === 'undefined') return;
+  if (
+    window.location.hash === '#/tutor-admin' ||
+    window.location.pathname === '/tutor-admin'
+  ) {
+    window.history.replaceState(null, '', '/');
+  }
+}
+
 const BUNDLED_IMAGE_BY_FILENAME: Record<string, string> = {
   'lughasmart_hero_banner_1794473845041.jpg': heroBannerImg,
   'children_word_game_learning_1794674777766.jpg': childrenWordGameImg,
@@ -588,7 +598,12 @@ export default function App() {
         if (!active || !data?.user) return;
         const user = data.user as UserProfile;
         setCurrentUser(user);
-        setActiveView(user.role === 'tutor' && user.isAdmin ? 'tutor' : 'enrollment');
+        if (user.role === 'tutor' && user.isAdmin) {
+          setActiveView('tutor');
+        } else if (user.role === 'student') {
+          clearTutorAdminRoute();
+          setActiveView('enrollment');
+        }
       })
       .catch(() => {
         if (active) setAuthNotice('Could not verify your saved sign-in. Please sign in again.');
@@ -901,8 +916,11 @@ export default function App() {
               httpStatus: 403,
               details: `Blocked student (${currentUser.fullName}) from accessing isolated Tutor/Admin portal.`,
             });
+            clearTutorAdminRoute();
+            setActiveView('enrollment');
+          } else {
+            setActiveView('tutor_gate');
           }
-          setActiveView('tutor_gate');
         }
       }
     };
@@ -938,9 +956,7 @@ export default function App() {
   };
 
   const clearAdminHashAndGoLanding = () => {
-    if (window.location.hash === '#/tutor-admin') {
-      window.history.replaceState(null, '', window.location.pathname || '/');
-    }
+    clearTutorAdminRoute();
     setActiveView('landing');
   };
 
@@ -954,6 +970,7 @@ export default function App() {
     if (currentUser.role === 'tutor') {
       return;
     }
+    clearTutorAdminRoute();
     setCheckoutCompleted(false);
     setCheckoutCourse(course);
   };
@@ -964,9 +981,7 @@ export default function App() {
       return;
     }
     if (view === 'enrollment') {
-      if (window.location.hash === '#/tutor-admin') {
-        window.history.replaceState(null, '', window.location.pathname || '/');
-      }
+      clearTutorAdminRoute();
       if (!currentUser) {
         setAuthNotice('Please register or log in to view your Enrollment Area.');
         setShowAuthModal(true);
@@ -1021,6 +1036,7 @@ export default function App() {
 
   const handleStudentLoginSuccess = (user: UserProfile) => {
     if (user.role !== 'student') return;
+    clearTutorAdminRoute();
     setCurrentUser(user);
     setAuthNotice(null);
 
