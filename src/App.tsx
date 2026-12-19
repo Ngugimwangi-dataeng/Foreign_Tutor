@@ -460,7 +460,7 @@ function mapApiQuestion(
   const matched = coursesList.find((c) => c.id === courseId);
   const rawReply = raw.tutor_reply ?? raw.tutorReply;
   const tutorReply = typeof rawReply === 'string' && rawReply.trim() ? rawReply : undefined;
-  const rawRepliedBy = raw.replied_by_name ?? raw.repliedByName;
+  const rawRepliedBy = raw.replied_by_name ?? raw.repliedByName ?? raw.replied_by;
   const repliedByName =
     typeof rawRepliedBy === 'string' && rawRepliedBy.trim() ? rawRepliedBy : undefined;
   const rawRepliedAt = raw.replied_at ?? raw.repliedAt;
@@ -707,6 +707,58 @@ export default function App() {
 
     return () => {
       active = false;
+    };
+  }, [currentUser, courses]);
+
+  useEffect(() => {
+    if (!currentUser || currentUser.role !== 'student') return;
+    let active = true;
+    let requestInFlight = false;
+
+    const refreshStudentTests = async () => {
+      if (requestInFlight || document.hidden) return;
+      requestInFlight = true;
+      try {
+        const response = await fetch('/api/student/tests');
+        if (!response.ok) {
+          const data = await response.json().catch(() => null);
+          throw new Error(data?.error || 'Unable to refresh assigned tests.');
+        }
+        const data = await response.json();
+        if (!active || !Array.isArray(data.tests)) return;
+        const publishedTests = (data.tests as Record<string, unknown>[]).map((test) =>
+          mapApiTest(test, courses)
+        );
+        setTests((previous) => [
+          ...publishedTests,
+          ...previous.filter((test) => !test.id.startsWith('test_')),
+        ]);
+      } catch (error) {
+        if (active) {
+          console.error(
+            'Unable to refresh assigned tests:',
+            error instanceof Error ? error.message : error
+          );
+        }
+      } finally {
+        requestInFlight = false;
+      }
+    };
+
+    const refreshWhenVisible = () => {
+      if (!document.hidden) void refreshStudentTests();
+    };
+
+    void refreshStudentTests();
+    const intervalId = window.setInterval(refreshWhenVisible, LIVE_SYNC_INTERVAL_MS);
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    window.addEventListener('focus', refreshWhenVisible);
+
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+      window.removeEventListener('focus', refreshWhenVisible);
     };
   }, [currentUser, courses]);
 
@@ -1827,36 +1879,30 @@ export default function App() {
 
   const handleCreateTest = async (test: Omit<LanguageTest, 'id' | 'createdAt'>) => {
     if (!currentUser || currentUser.role !== 'tutor' || !currentUser.isAdmin) return;
-    const tempId = `test-${Date.now()}`;
-    const localTest: LanguageTest = {
-      ...test,
-      id: tempId,
-      createdAt: new Date().toISOString().slice(0, 10),
-    };
-    setTests((prev) => [localTest, ...prev]);
+    const res = await fetch('/api/tutor/tests', {
+      method: 'POST',
+      headers: tutorHeaders(),
+      body: JSON.stringify({
+        course_id: test.courseId,
+        audience: test.audience,
+        title: test.title,
+        description: test.description,
+        questions: test.questions,
+      }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      throw new Error(data?.error || 'Unable to publish the test.');
+    }
+    if (!data?.test) {
+      throw new Error('The server did not return the saved test.');
+    }
 
-    try {
-      const res = await fetch('/api/tutor/tests', {
-        method: 'POST',
-        headers: tutorHeaders(),
-        body: JSON.stringify({
-          course_id: test.courseId,
-          audience: test.audience,
-          title: test.title,
-          description: test.description,
-          questions: test.questions,
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.test) {
-          const saved = mapApiTest(data.test as Record<string, unknown>, courses);
-          setTests((prev) =>
-            prev.map((t) => (t.id === tempId ? { ...saved, languageName: test.languageName } : t))
-          );
-        }
-      }
-    } catch {}
+    const saved = mapApiTest(data.test as Record<string, unknown>, courses);
+    setTests((prev) => [
+      { ...saved, languageName: test.languageName },
+      ...prev.filter((existing) => existing.id !== saved.id),
+    ]);
   };
 
   const handleFeedbackAudio = (submissionId: string, feedback: string) => {

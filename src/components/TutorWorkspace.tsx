@@ -71,7 +71,7 @@ interface TutorWorkspaceProps {
     material: Omit<SharedMaterial, 'id' | 'createdAt'>,
     file?: File
   ) => Promise<SharedMaterial>;
-  onCreateTest: (test: Omit<LanguageTest, 'id' | 'createdAt'>) => void;
+  onCreateTest: (test: Omit<LanguageTest, 'id' | 'createdAt'>) => Promise<void>;
   onFeedbackAudio: (submissionId: string, feedback: string) => void;
   onToggleUserSuspended: (uid: string) => void;
   onToggleTestAccess: (uid: string) => Promise<UserProfile>;
@@ -267,6 +267,8 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
   const [optC, setOptC] = useState('');
   const [correctIdx, setCorrectIdx] = useState(0);
   const [testNotice, setTestNotice] = useState<string | null>(null);
+  const [testNoticeIsError, setTestNoticeIsError] = useState(false);
+  const [isPublishingTest, setIsPublishingTest] = useState(false);
 
   const [audioNotes, setAudioNotes] = useState<Record<string, string>>({});
   const [attendanceSessionId, setAttendanceSessionId] = useState('');
@@ -1076,37 +1078,57 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
     }
   };
 
-  const handlePublishTest = (e: React.FormEvent) => {
+  const handlePublishTest = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!testTitle.trim() || !qPrompt.trim() || !optA.trim() || !optB.trim()) return;
+    if (
+      isPublishingTest ||
+      !testTitle.trim() ||
+      !qPrompt.trim() ||
+      !optA.trim() ||
+      !optB.trim()
+    ) {
+      return;
+    }
     const course = resolveCourseForId(testCourseId);
     const options = [optA.trim(), optB.trim(), optC.trim()].filter(Boolean);
 
-    onCreateTest({
-      courseId: course.id,
-      languageName: course.languageName,
-      audience: course.audience,
-      title: testTitle.trim(),
-      description: `Tutor-published assessment for ${course.languageName}`,
-      tutorUid: currentUser.uid,
-      questions: [
-        {
-          id: `q-${Date.now()}`,
-          prompt: qPrompt.trim(),
-          options,
-          correctIndex: Math.min(correctIdx, options.length - 1),
-        },
-      ],
-    });
+    setIsPublishingTest(true);
+    setTestNotice(null);
+    setTestNoticeIsError(false);
+    try {
+      await onCreateTest({
+        courseId: course.id,
+        languageName: course.languageName,
+        audience: course.audience,
+        title: testTitle.trim(),
+        description: `Tutor-published assessment for ${course.languageName}`,
+        tutorUid: currentUser.uid,
+        questions: [
+          {
+            id: `q-${Date.now()}`,
+            prompt: qPrompt.trim(),
+            options,
+            correctIndex: Math.min(correctIdx, options.length - 1),
+          },
+        ],
+      });
 
-    setTestTitle('');
-    setQPrompt('');
-    setOptA('');
-    setOptB('');
-    setOptC('');
-    playAudioChime('success');
-    setTestNotice(`Test published to ${course.languageName} students.`);
-    setTimeout(() => setTestNotice(null), 3500);
+      setTestTitle('');
+      setQPrompt('');
+      setOptA('');
+      setOptB('');
+      setOptC('');
+      playAudioChime('success');
+      setTestNotice(`Test published to ${course.languageName} students.`);
+      setTimeout(() => setTestNotice(null), 3500);
+    } catch (error) {
+      setTestNoticeIsError(true);
+      setTestNotice(
+        error instanceof Error ? error.message : 'Unable to publish the test.'
+      );
+    } finally {
+      setIsPublishingTest(false);
+    }
   };
 
   const handleSaveAudioFeedback = async (submissionId: string, feedback: string) => {
@@ -2666,7 +2688,14 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
             </h2>
 
             {testNotice && (
-              <div className="p-3 rounded-xl bg-[#0F6B4B]/10 border border-[#0F6B4B]/30 text-[#0F6B4B] font-semibold">
+              <div
+                role={testNoticeIsError ? 'alert' : 'status'}
+                className={`p-3 rounded-xl border font-semibold ${
+                  testNoticeIsError
+                    ? 'bg-red-50 border-red-200 text-red-700'
+                    : 'bg-[#0F6B4B]/10 border-[#0F6B4B]/30 text-[#0F6B4B]'
+                }`}
+              >
                 {testNotice}
               </div>
             )}
@@ -2747,9 +2776,10 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
 
             <button
               type="submit"
+              disabled={isPublishingTest}
               className="w-full py-2.5 bg-[#0F6B4B] hover:bg-[#0B533A] text-white font-semibold rounded-xl cursor-pointer"
             >
-              Publish Test to Students
+              {isPublishingTest ? 'Publishing…' : 'Publish Test to Students'}
             </button>
           </form>
 

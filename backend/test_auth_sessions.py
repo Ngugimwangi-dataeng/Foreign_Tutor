@@ -528,6 +528,48 @@ class TestStudentAccessApiTests(unittest.TestCase):
         self.assertEqual(connection.enrollment_inserts, [])
 
 
+class StudentTestsApiTests(unittest.TestCase):
+    def test_student_receives_tests_for_active_enrollments_with_questions(self):
+        connection = _FakeStudentTestsConnection(
+            [
+                {
+                    "id": "test_123",
+                    "course_id": "adult-fr",
+                    "audience": "adult",
+                    "title": "French basics",
+                    "description": "Greetings",
+                    "created_by": 7,
+                    "created_at": "2026-12-20",
+                    "question_id": 1,
+                    "prompt": "Bonjour means?",
+                    "options_json": ["Hello", "Goodbye"],
+                    "correct_index": 0,
+                }
+            ]
+        )
+        request = _FakeStudentTestsRequest()
+
+        with patch("backend.app.get_conn", return_value=connection):
+            LughaHandler.do_GET(request)
+
+        self.assertEqual(request.response[1], 200)
+        self.assertEqual(
+            request.response[0]["tests"][0]["questions"],
+            [
+                {
+                    "id": "1",
+                    "prompt": "Bonjour means?",
+                    "options": ["Hello", "Goodbye"],
+                    "correctIndex": 0,
+                }
+            ],
+        )
+        query, params = connection.queries[0]
+        self.assertIn("e.student_id = %s", query)
+        self.assertIn("e.payment_status = 'completed'", query)
+        self.assertEqual(params, (12,))
+
+
 class TutorCredentialApiTests(unittest.TestCase):
     def test_admin_can_reset_tutor_password_and_generate_hashed_pin(self):
         connection = _FakeTutorCredentialsConnection()
@@ -760,6 +802,40 @@ class _FakeTestAccessRequest:
 
     def _send_json(self, payload, status=200, **_kwargs):
         self.response = (payload, status)
+
+
+class _FakeStudentTestsRequest:
+    path = "/api/student/tests"
+
+    def __init__(self):
+        self.response = None
+
+    def _authenticated_user(self):
+        return {"id": 12, "role": "student"}
+
+    def _send_json(self, payload, status=200, **_kwargs):
+        self.response = (payload, status)
+
+
+class _FakeStudentTestsConnection:
+    def __init__(self, rows):
+        self.rows = rows
+        self.queries = []
+
+    def execute(self, query, params=()):
+        self.queries.append((query, params))
+        return _FakeStudentTestsCursor(self.rows)
+
+    def close(self):
+        pass
+
+
+class _FakeStudentTestsCursor:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def fetchall(self):
+        return self.rows
 
 
 class _FakeTestAccessConnection:

@@ -1151,6 +1151,72 @@ class LughaHandler(BaseHTTPRequestHandler):
             self._send_json({"user": auth_user_payload(actor)})
             return
 
+        if path == "/api/student/tests":
+            actor = self._authenticated_user()
+            if not actor:
+                self._send_json({"error": "Authentication required."}, status=401)
+                return
+            if actor["role"] != "student":
+                self._send_json({"error": "Student account required."}, status=403)
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT t.id, t.course_id, t.audience, t.title, t.description,
+                               t.created_by, t.created_at,
+                               tq.id AS question_id, tq.prompt, tq.options_json,
+                               tq.correct_index
+                        FROM tests t
+                        LEFT JOIN test_questions tq ON tq.test_id = t.id
+                        WHERE EXISTS (
+                            SELECT 1 FROM enrollments e
+                            WHERE e.student_id = %s AND e.course_id = t.course_id
+                              AND e.payment_status = 'completed'
+                              AND (
+                                  e.plan_type <> 'monthly_pass'
+                                  OR e.expires_at > NOW()
+                              )
+                        )
+                        ORDER BY t.created_at DESC, tq.id ASC
+                        """,
+                        (actor["id"],),
+                    ).fetchall()
+                    tests_by_id: dict[str, dict] = {}
+                    for row in rows:
+                        test_id = str(row["id"])
+                        test = tests_by_id.setdefault(
+                            test_id,
+                            {
+                                "id": test_id,
+                                "course_id": row["course_id"],
+                                "audience": row["audience"],
+                                "title": row["title"],
+                                "description": row["description"],
+                                "created_by": row["created_by"],
+                                "created_at": row["created_at"],
+                                "questions": [],
+                            },
+                        )
+                        if row["question_id"] is None:
+                            continue
+                        options = row["options_json"]
+                        if isinstance(options, str):
+                            options = json.loads(options)
+                        test["questions"].append(
+                            {
+                                "id": str(row["question_id"]),
+                                "prompt": row["prompt"],
+                                "options": options if isinstance(options, list) else [],
+                                "correctIndex": int(row["correct_index"]),
+                            }
+                        )
+                    self._send_json({"tests": list(tests_by_id.values())})
+                finally:
+                    conn.close()
+            return
+
         if path == "/api/me/state":
             actor = self._authenticated_user()
             if not actor:
