@@ -1226,6 +1226,40 @@ class LughaHandler(BaseHTTPRequestHandler):
                     conn.close()
             return
 
+        if path == "/api/student/live-sessions":
+            actor = self._authenticated_user()
+            if not actor:
+                self._send_json({"error": "Authentication required."}, status=401)
+                return
+            if actor["role"] != "student":
+                self._send_json({"error": "Student account required."}, status=403)
+                return
+            with DB_LOCK:
+                conn = get_conn()
+                try:
+                    sessions = conn.execute(
+                        """
+                        SELECT DISTINCT ls.*, c.language_name, c.audience
+                        FROM live_sessions ls
+                        JOIN courses c ON c.id = ls.course_id
+                        WHERE EXISTS (
+                            SELECT 1 FROM enrollments e
+                            WHERE e.student_id = %s AND e.course_id = ls.course_id
+                              AND e.payment_status = 'completed'
+                              AND (
+                                  e.plan_type <> 'monthly_pass'
+                                  OR e.expires_at > NOW()
+                              )
+                        )
+                        ORDER BY ls.session_date DESC, ls.updated_at DESC
+                        """,
+                        (actor["id"],),
+                    ).fetchall()
+                    self._send_json({"live_sessions": [dict(row) for row in sessions]})
+                finally:
+                    conn.close()
+            return
+
         if path == "/api/student/makeups":
             actor = self._authenticated_user()
             if not actor:
