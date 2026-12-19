@@ -33,8 +33,15 @@ const DJANGO_HOST = '127.0.0.1';
 const DJANGO_PORT = Number(process.env.DJANGO_PORT) || 8000;
 const BACKEND_STARTUP_TIMEOUT_MS = 30_000;
 const BACKEND_HEALTH_REQUEST_TIMEOUT_MS = 5_000;
-const ADMIN_URL_PREFIX =
-  '/' + (process.env.ADMIN_URL_PATH || 'secure-faculty-admin-9f3a').replace(/^\/+|\/+$/g, '');
+const configuredAdminUrlPath = (
+  process.env.ADMIN_URL_PATH || 'secure-faculty-admin-9f3a'
+)
+  .trim()
+  .replace(/^\/+|\/+$/g, '');
+if (!configuredAdminUrlPath) {
+  throw new Error('ADMIN_URL_PATH must be a non-root path.');
+}
+const ADMIN_URL_PREFIX = `/${configuredAdminUrlPath}`;
 const SESSION_COOKIE_NAME = 'lugha_session';
 const SESSION_MAX_AGE_SECONDS = 8 * 60 * 60;
 
@@ -44,6 +51,7 @@ type AuthenticatedUser = {
   email: string;
   role: string;
   is_admin: boolean;
+  auth_session_version: number;
 };
 
 function sessionSigningKey(): Buffer {
@@ -69,8 +77,40 @@ function sessionTokenFromRequest(req: Request): string | null {
 async function authenticatedUser(req: Request): Promise<AuthenticatedUser | null> {
   const token = sessionTokenFromRequest(req);
   if (!token) return null;
-  const [uid, expiresAtText, signatureText, ...extra] = token.split('.');
-  if (!uid || !expiresAtText || !signatureText || extra.length > 0) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 && parts.length !== 4) return null;
+
+  const uid = parts[0];
+  if (!uid || !/^[A-Za-z0-9_-]+$/.test(uid)) return null;
+
+  let authVersion = 0;
+  let expiresAtText: string;
+  let signatureText: string;
+  let payload: string;
+  if (parts.length === 4) {
+    const authVersionText = parts[1];
+    expiresAtText = parts[2];
+    signatureText = parts[3];
+    if (
+      !authVersionText ||
+      !/^\d+$/.test(authVersionText) ||
+      !expiresAtText ||
+      !signatureText
+    ) {
+      return null;
+    }
+    authVersion = Number(authVersionText);
+    if (!Number.isSafeInteger(authVersion)) return null;
+    payload = `${uid}.${authVersionText}.${expiresAtText}`;
+  } else {
+    expiresAtText = parts[1];
+    signatureText = parts[2];
+    if (!expiresAtText || !signatureText) return null;
+    payload = `${uid}.${expiresAtText}`;
+  }
+  if (!/^\d+$/.test(expiresAtText) || !/^[A-Za-z0-9_-]+$/.test(signatureText)) {
+    return null;
+  }
 
   const expiresAt = Number(expiresAtText);
   const now = Math.floor(Date.now() / 1000);
@@ -82,7 +122,6 @@ async function authenticatedUser(req: Request): Promise<AuthenticatedUser | null
     return null;
   }
 
-  const payload = `${uid}.${expiresAtText}`;
   const expected = createHmac('sha256', sessionSigningKey()).update(payload).digest();
   const provided = Buffer.from(signatureText, 'base64url');
   if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
@@ -90,11 +129,12 @@ async function authenticatedUser(req: Request): Promise<AuthenticatedUser | null
   }
 
   const { rows } = await pool.query<AuthenticatedUser>(
-    `SELECT uid, full_name, email, role, is_admin
+    `SELECT uid, full_name, email, role, is_admin, auth_session_version
      FROM users WHERE uid = $1 AND is_active = TRUE`,
     [uid],
   );
-  return rows[0] || null;
+  const user = rows[0];
+  return user && Number(user.auth_session_version) === authVersion ? user : null;
 }
 
 function sameOriginRequest(req: Request): boolean {

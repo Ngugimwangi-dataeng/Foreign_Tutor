@@ -599,7 +599,8 @@ export default function App() {
         const user = data.user as UserProfile;
         setCurrentUser(user);
         if (user.role === 'tutor' && user.isAdmin) {
-          setActiveView(isTutorAdminUrl() ? 'tutor' : 'landing');
+          clearTutorAdminRoute();
+          setActiveView('landing');
         } else if (user.role === 'student') {
           clearTutorAdminRoute();
           setActiveView('enrollment');

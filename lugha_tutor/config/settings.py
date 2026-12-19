@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 
 import dj_database_url
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -29,7 +30,9 @@ CSRF_TRUSTED_ORIGINS = [
 ]
 
 # Hidden admin path for security-by-obscurity alongside staff checks
-ADMIN_URL_PATH = os.getenv("ADMIN_URL_PATH", "secure-faculty-admin-9f3a/").lstrip("/")
+ADMIN_URL_PATH = os.getenv("ADMIN_URL_PATH", "secure-faculty-admin-9f3a/").strip().strip("/")
+if not ADMIN_URL_PATH:
+    raise ImproperlyConfigured("ADMIN_URL_PATH must be a non-root path.")
 if not ADMIN_URL_PATH.endswith("/"):
     ADMIN_URL_PATH += "/"
 
