@@ -14,6 +14,7 @@ import {
   SecurityAuditLog,
 } from '../types';
 import { CourseQAChatbox } from './CourseQAChatbox';
+import { JitsiMeeting } from './JitsiMeeting';
 import { playAudioChime } from '../utils/audio';
 import {
   ShieldAlert,
@@ -58,8 +59,13 @@ interface TutorWorkspaceProps {
   onSaveCourse?: (course: Omit<Course, 'id'> & { id?: string }) => Promise<void> | void;
   onDeleteCourse?: (courseId: string) => Promise<void> | void;
   onVerifyEnrollment: (enrollmentId: string, status: 'completed' | 'revoked') => void;
-  onAddOrUpdateLiveSession: (session: Omit<DailyLiveSession, 'id' | 'updatedAt'>) => void;
-  onUpdateSessionStatus: (sessionId: string, status: DailyLiveSession['status']) => void;
+  onAddOrUpdateLiveSession: (
+    session: Omit<DailyLiveSession, 'id' | 'updatedAt'>
+  ) => Promise<void> | void;
+  onUpdateSessionStatus: (
+    sessionId: string,
+    status: DailyLiveSession['status']
+  ) => Promise<void> | void;
   onSendClassEmail: (email: Omit<ClassEmailNotification, 'id' | 'sentAt'>) => void;
   onAddMaterial: (
     material: Omit<SharedMaterial, 'id' | 'createdAt'>,
@@ -226,6 +232,9 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
   const [sessEnd, setSessEnd] = useState('21:00 EAT');
   const [sessTopic, setSessTopic] = useState('');
   const [sessNotice, setSessNotice] = useState<string | null>(null);
+  const [sessNoticeIsError, setSessNoticeIsError] = useState(false);
+  const [isPublishingSession, setIsPublishingSession] = useState(false);
+  const [activeTutorMeeting, setActiveTutorMeeting] = useState<DailyLiveSession | null>(null);
 
   const [emailTarget, setEmailTarget] = useState<Enrollment | 'all_course' | null>(null);
   const [emailCourseId, setEmailCourseId] = useState(defaultCourseId);
@@ -639,25 +648,57 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
     }
   };
 
-  const handleCreateLiveSession = (e: React.FormEvent) => {
+  const handleCreateLiveSession = async (e: React.FormEvent) => {
     e.preventDefault();
     const course = resolveCourseForId(sessCourseId);
-    onAddOrUpdateLiveSession({
-      courseId: course.id,
-      languageName: course.languageName,
-      audience: course.audience,
-      sessionDate: sessDate,
-      startTimeEat: sessStart.trim() || '18:00 EAT',
-      endTimeEat: sessEnd.trim() || (course.audience === 'adult' ? '21:00 EAT' : '19:00 EAT'),
-      topic: sessTopic.trim() || `${course.languageName} Daily Live Class`,
-      jitsiRoomUrl: `https://meet.jit.si/${course.jitsiRoomName}`,
-      status: 'scheduled',
-      tutorName: course.tutorName || currentUser.fullName,
-    });
-    setSessTopic('');
-    playAudioChime('success');
-    setSessNotice(`Daily live session published for ${sessDate}.`);
-    setTimeout(() => setSessNotice(null), 3500);
+    setIsPublishingSession(true);
+    setSessNotice(null);
+    try {
+      await onAddOrUpdateLiveSession({
+        courseId: course.id,
+        languageName: course.languageName,
+        audience: course.audience,
+        sessionDate: sessDate,
+        startTimeEat: sessStart.trim() || '18:00 EAT',
+        endTimeEat: sessEnd.trim() || (course.audience === 'adult' ? '21:00 EAT' : '11:00 EAT'),
+        topic: sessTopic.trim() || `${course.languageName} Daily Live Class`,
+        jitsiRoomUrl: `https://meet.jit.si/${course.jitsiRoomName}`,
+        status: 'scheduled',
+        tutorName: currentUser.fullName,
+      });
+      setSessTopic('');
+      playAudioChime('success');
+      setSessNoticeIsError(false);
+      setSessNotice(`Daily live session published for ${sessDate}.`);
+    } catch (error) {
+      setSessNoticeIsError(true);
+      setSessNotice(
+        error instanceof Error ? error.message : 'Unable to publish the live session.'
+      );
+    } finally {
+      setIsPublishingSession(false);
+    }
+  };
+
+  const updateLiveSessionStatus = async (
+    sessionId: string,
+    status: DailyLiveSession['status']
+  ) => {
+    setSessNotice(null);
+    try {
+      await onUpdateSessionStatus(sessionId, status);
+      setSessNoticeIsError(false);
+      setSessNotice('Live session status updated.');
+    } catch (error) {
+      setSessNoticeIsError(true);
+      setSessNotice(
+        error instanceof Error ? error.message : 'Unable to update live session status.'
+      );
+    }
+  };
+
+  const handleTutorJoined = (sessionId: string) => {
+    void updateLiveSessionStatus(sessionId, 'live_now');
   };
 
   const handleSaveAttendance = async () => {
@@ -1732,7 +1773,14 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
             </p>
 
             {sessNotice && (
-              <div className="p-3 rounded-xl bg-[#0F6B4B]/10 border border-[#0F6B4B]/30 text-[#0F6B4B] font-semibold">
+              <div
+                role={sessNoticeIsError ? 'alert' : 'status'}
+                className={`p-3 rounded-xl border font-semibold ${
+                  sessNoticeIsError
+                    ? 'bg-red-50 border-red-200 text-red-700'
+                    : 'bg-[#0F6B4B]/10 border-[#0F6B4B]/30 text-[#0F6B4B]'
+                }`}
+              >
                 {sessNotice}
               </div>
             )}
@@ -1804,13 +1852,40 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
 
             <button
               type="submit"
-              className="w-full py-2.5 bg-[#0F6B4B] hover:bg-[#0B533A] text-white font-semibold rounded-xl cursor-pointer"
+              disabled={isPublishingSession}
+              className="w-full py-2.5 bg-[#0F6B4B] hover:bg-[#0B533A] text-white font-semibold rounded-xl disabled:opacity-50 cursor-pointer"
             >
-              Publish Daily Live Session
+              {isPublishingSession ? 'Publishing...' : 'Publish Daily Live Session'}
             </button>
           </form>
 
           <div className="lg:col-span-7 space-y-4">
+            {activeTutorMeeting && (
+              <section className="bg-white border border-[#0F6B4B]/30 rounded-2xl overflow-hidden">
+                <div className="px-5 py-3 border-b border-[#E5E3DC] flex items-center justify-between gap-3 text-xs">
+                  <div>
+                    <div className="font-semibold text-[#0F6B4B]">
+                      Hosting {activeTutorMeeting.languageName}: {activeTutorMeeting.topic}
+                    </div>
+                    <div className="text-[#71717A] mt-1">
+                      You joined as {currentUser.fullName}. Start the room before students join.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTutorMeeting(null)}
+                    className="text-[#52525B] hover:text-[#18181B] font-medium cursor-pointer"
+                  >
+                    Close Room
+                  </button>
+                </div>
+                <JitsiMeeting
+                  roomUrl={activeTutorMeeting.jitsiRoomUrl}
+                  displayName={currentUser.fullName}
+                  onJoined={() => handleTutorJoined(activeTutorMeeting.id)}
+                />
+              </section>
+            )}
             <h3 className="font-display text-xl font-semibold text-[#18181B]">
               Active Daily Live Sessions ({liveSessions.length})
             </h3>
@@ -1836,9 +1911,12 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
                   <div className="flex items-center gap-2 shrink-0">
                     <select
                       value={sess.status}
-                      onChange={(e) =>
-                        onUpdateSessionStatus(sess.id, e.target.value as DailyLiveSession['status'])
-                      }
+                      onChange={(e) => {
+                        void updateLiveSessionStatus(
+                          sess.id,
+                          e.target.value as DailyLiveSession['status']
+                        );
+                      }}
                       className="px-2.5 py-1.5 rounded-lg border border-[#D4D4D8] bg-white font-medium"
                     >
                       <option value="scheduled">Scheduled</option>
@@ -1846,14 +1924,13 @@ export const TutorWorkspace: React.FC<TutorWorkspaceProps> = ({
                       <option value="completed">Completed</option>
                       <option value="cancelled">Cancelled — reschedule</option>
                     </select>
-                    <a
-                      href={sess.jitsiRoomUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="px-3 py-1.5 bg-[#0F6B4B] text-white rounded-lg font-semibold"
+                    <button
+                      type="button"
+                      onClick={() => setActiveTutorMeeting(sess)}
+                      className="px-3 py-1.5 bg-[#0F6B4B] text-white rounded-lg font-semibold cursor-pointer"
                     >
-                      Launch Jitsi
-                    </a>
+                      {activeTutorMeeting?.id === sess.id ? 'Room Open' : 'Launch as Host'}
+                    </button>
                   </div>
                 </div>
               );

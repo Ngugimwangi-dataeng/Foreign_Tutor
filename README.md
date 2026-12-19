@@ -1,5 +1,7 @@
 # LughaSmart Tutor System
 
+For a complete system explanation, architecture, database model, API inventory, security model, payment flow, and operations guide, see [PROJECT_DOCUMENTATION.md](PROJECT_DOCUMENTATION.md).
+
 ## Run Locally
 
 **Prerequisites:** Node.js, Python 3, and PostgreSQL

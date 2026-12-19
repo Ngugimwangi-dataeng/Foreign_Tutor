@@ -27,6 +27,7 @@ export const CourseQAChatbox: React.FC<CourseQAChatboxProps> = ({
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [filterStatus, setFilterStatus] = useState<'all' | 'open' | 'answered'>('all');
   const [submitting, setSubmitting] = useState(false);
+  const [submissionError, setSubmissionError] = useState<string | null>(null);
 
   const visibleQuestions = questions.filter((q) => {
     if (filterStatus !== 'all' && q.status !== filterStatus) return false;
@@ -38,6 +39,7 @@ export const CourseQAChatbox: React.FC<CourseQAChatboxProps> = ({
     if (!questionText.trim() || !onAskQuestion) return;
     const course = courses.find((c) => c.id === selectedCourseId) || courses[0];
     setSubmitting(true);
+    setSubmissionError(null);
     try {
       await onAskQuestion({
         courseId: course?.id || selectedCourseId,
@@ -45,6 +47,10 @@ export const CourseQAChatbox: React.FC<CourseQAChatboxProps> = ({
         questionText: questionText.trim(),
       });
       setQuestionText('');
+    } catch (error) {
+      setSubmissionError(
+        error instanceof Error ? error.message : 'Unable to send your question.'
+      );
     } finally {
       setSubmitting(false);
     }
@@ -54,9 +60,14 @@ export const CourseQAChatbox: React.FC<CourseQAChatboxProps> = ({
     const text = (replyDrafts[questionId] || '').trim();
     if (!text || !onReplyQuestion) return;
     setSubmitting(true);
+    setSubmissionError(null);
     try {
       await onReplyQuestion(questionId, text);
       setReplyDrafts((prev) => ({ ...prev, [questionId]: '' }));
+    } catch (error) {
+      setSubmissionError(
+        error instanceof Error ? error.message : 'Unable to send your reply.'
+      );
     } finally {
       setSubmitting(false);
     }
@@ -142,6 +153,12 @@ export const CourseQAChatbox: React.FC<CourseQAChatboxProps> = ({
             </div>
           </div>
         </form>
+      )}
+
+      {submissionError && (
+        <p role="alert" className="text-xs text-red-700">
+          {submissionError}
+        </p>
       )}
 
       <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1">

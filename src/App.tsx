@@ -43,6 +43,8 @@ import swahiliCoastalImg from './assets/images/swahili_coastal_lamu_179447384583
 import nairobiMarketImg from './assets/images/nairobi_market_visual_lesson_1794674778595.jpg';
 import tutorAminaAvatarImg from './assets/images/tutor_amina_avatar_1794473845671.jpg';
 
+const LIVE_SYNC_INTERVAL_MS = 5_000;
+
 const INITIAL_AUDIT_LOGS: SecurityAuditLog[] = [
   {
     id: 'audit-init-1',
@@ -599,21 +601,52 @@ export default function App() {
   useEffect(() => {
     if (!currentUser) return;
     let active = true;
+    let requestInFlight = false;
 
-    fetch('/api/questions')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!active || !data || !Array.isArray(data.questions)) return;
-        setQuestions(
-          (data.questions as Record<string, unknown>[]).map((q) =>
-            mapApiQuestion(q, courses)
-          )
+    const refreshQuestions = async () => {
+      if (requestInFlight) return;
+      requestInFlight = true;
+      try {
+        const response = await fetch('/api/questions');
+        if (!response.ok) {
+          const data = await response.json().catch(() => null);
+          throw new Error(data?.error || 'Unable to refresh course questions.');
+        }
+        const data = await response.json();
+        if (!active || !Array.isArray(data.questions)) return;
+        const latestQuestions = (data.questions as Record<string, unknown>[]).map((q) =>
+          mapApiQuestion(q, courses)
         );
-      })
-      .catch(() => {});
+        setQuestions((previous) => [
+          ...previous.filter((question) => question.id.startsWith('temp-q-')),
+          ...latestQuestions,
+        ]);
+      } catch (error) {
+        if (active) {
+          console.error(
+            'Unable to refresh course questions:',
+            error instanceof Error ? error.message : error
+          );
+        }
+      } finally {
+        requestInFlight = false;
+      }
+    };
+
+    const refreshWhenVisible = () => {
+      if (!document.hidden) void refreshQuestions();
+    };
+
+    void refreshQuestions();
+    const intervalId = window.setInterval(refreshWhenVisible, LIVE_SYNC_INTERVAL_MS);
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    window.addEventListener('focus', refreshWhenVisible);
 
     return () => {
       active = false;
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+      window.removeEventListener('focus', refreshWhenVisible);
     };
   }, [currentUser, courses]);
 
@@ -665,16 +698,67 @@ export default function App() {
   useEffect(() => {
     if (!currentUser || currentUser.role !== 'student') return;
     let active = true;
+    let requestInFlight = false;
 
-    fetch('/api/materials')
-      .then(async (response) => {
+    const refreshLiveSessions = async () => {
+      if (requestInFlight || document.hidden) return;
+      requestInFlight = true;
+      try {
+        const response = await fetch('/api/student/live-sessions');
+        if (!response.ok) {
+          const data = await response.json().catch(() => null);
+          throw new Error(data?.error || 'Unable to refresh live sessions.');
+        }
+        const data = await response.json();
+        if (!active || !Array.isArray(data.live_sessions)) return;
+        setLiveSessions(
+          (data.live_sessions as Record<string, unknown>[]).map((session) =>
+            mapApiLiveSession(session, courses)
+          )
+        );
+      } catch (error) {
+        if (active) {
+          console.error(
+            'Unable to refresh student live sessions:',
+            error instanceof Error ? error.message : error
+          );
+        }
+      } finally {
+        requestInFlight = false;
+      }
+    };
+
+    const refreshWhenVisible = () => {
+      if (!document.hidden) void refreshLiveSessions();
+    };
+
+    const intervalId = window.setInterval(refreshWhenVisible, LIVE_SYNC_INTERVAL_MS);
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    window.addEventListener('focus', refreshWhenVisible);
+
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+      window.removeEventListener('focus', refreshWhenVisible);
+    };
+  }, [currentUser, courses]);
+
+  useEffect(() => {
+    if (!currentUser || currentUser.role !== 'student') return;
+    let active = true;
+
+    let requestInFlight = false;
+    const refreshMaterials = async () => {
+      if (requestInFlight) return;
+      requestInFlight = true;
+      try {
+        const response = await fetch('/api/materials');
         if (!response.ok) {
           const data = await response.json().catch(() => null);
           throw new Error(data?.error || 'Unable to load course materials.');
         }
-        return response.json();
-      })
-      .then((data) => {
+        const data = await response.json();
         if (!active || !Array.isArray(data.materials)) return;
         const uploadedMaterials = (data.materials as Record<string, unknown>[]).map((material) =>
           mapApiMaterial(material, courses)
@@ -683,18 +767,32 @@ export default function App() {
           ...uploadedMaterials,
           ...previous.filter((material) => !material.id.startsWith('mat_')),
         ]);
-      })
-      .catch((error: unknown) => {
+      } catch (error: unknown) {
         if (active) {
           console.error(
-            'Unable to load student course materials:',
+            'Unable to refresh student course materials:',
             error instanceof Error ? error.message : error
           );
         }
-      });
+      } finally {
+        requestInFlight = false;
+      }
+    };
+
+    const refreshWhenVisible = () => {
+      if (!document.hidden) void refreshMaterials();
+    };
+
+    void refreshMaterials();
+    const intervalId = window.setInterval(refreshWhenVisible, LIVE_SYNC_INTERVAL_MS);
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    window.addEventListener('focus', refreshWhenVisible);
 
     return () => {
       active = false;
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+      window.removeEventListener('focus', refreshWhenVisible);
     };
   }, [currentUser, courses]);
 
@@ -1474,19 +1572,25 @@ export default function App() {
           question_text: questionText,
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.question) {
-          const saved = mapApiQuestion(data.question as Record<string, unknown>, courses);
-          setQuestions((prev) => prev.map((q) => (q.id === tempId ? saved : q)));
-        }
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(data?.error || 'Unable to send your question.');
       }
-    } catch {}
+      if (!data?.question) {
+        throw new Error('The server did not return the saved question.');
+      }
+      const saved = mapApiQuestion(data.question as Record<string, unknown>, courses);
+      setQuestions((prev) => prev.map((q) => (q.id === tempId ? saved : q)));
+    } catch (error) {
+      setQuestions((prev) => prev.filter((q) => q.id !== tempId));
+      throw error instanceof Error ? error : new Error('Unable to send your question.');
+    }
   };
 
   const handleReplyQuestion = async (questionId: string, tutorReply: string) => {
     if (!currentUser || currentUser.role !== 'tutor' || !currentUser.isAdmin) return;
     const nowIso = new Date().toISOString();
+    const previousQuestion = questions.find((question) => question.id === questionId);
     setQuestions((prev) =>
       prev.map((q) =>
         q.id === questionId
@@ -1511,14 +1615,23 @@ export default function App() {
           replied_by_name: currentUser.fullName,
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.question) {
-          const saved = mapApiQuestion(data.question as Record<string, unknown>, courses);
-          setQuestions((prev) => prev.map((q) => (q.id === questionId ? saved : q)));
-        }
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(data?.error || 'Unable to send your reply.');
       }
-    } catch {}
+      if (!data?.question) {
+        throw new Error('The server did not return the saved reply.');
+      }
+      const saved = mapApiQuestion(data.question as Record<string, unknown>, courses);
+      setQuestions((prev) => prev.map((q) => (q.id === questionId ? saved : q)));
+    } catch (error) {
+      if (previousQuestion) {
+        setQuestions((prev) =>
+          prev.map((q) => (q.id === questionId ? previousQuestion : q))
+        );
+      }
+      throw error instanceof Error ? error : new Error('Unable to send your reply.');
+    }
   };
 
   const handleVerifyEnrollment = (enrollmentId: string, status: 'completed' | 'revoked') => {
@@ -1539,71 +1652,75 @@ export default function App() {
   const handleAddOrUpdateLiveSession = async (
     sessData: Omit<DailyLiveSession, 'id' | 'updatedAt'>
   ) => {
-    if (!currentUser || currentUser.role !== 'tutor' || !currentUser.isAdmin) return;
+    if (!currentUser || currentUser.role !== 'tutor' || !currentUser.isAdmin) {
+      throw new Error('Tutor administrator access is required.');
+    }
     const tempId = `sess-${Date.now()}`;
-    const localSession: DailyLiveSession = {
-      ...sessData,
-      id: tempId,
-      updatedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
-    };
-    setLiveSessions((prev) => [localSession, ...prev]);
-
-    try {
-      const res = await fetch('/api/tutor/live-sessions', {
-        method: 'POST',
-        headers: tutorHeaders(),
-        body: JSON.stringify({
-          id: tempId,
-          course_id: sessData.courseId,
-          session_date: sessData.sessionDate,
-          start_time_eat: sessData.startTimeEat,
-          end_time_eat: sessData.endTimeEat,
-          topic: sessData.topic,
-          jitsi_room_url: sessData.jitsiRoomUrl,
-          status: sessData.status,
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.session) {
-          const saved = mapApiLiveSession(data.session as Record<string, unknown>, courses);
-          setLiveSessions((prev) =>
-            prev.map((s) =>
-              s.id === tempId
-                ? {
-                    ...saved,
-                    languageName: sessData.languageName,
-                    audience: sessData.audience,
-                    tutorName: sessData.tutorName,
-                  }
-                : s
-            )
-          );
-        }
-      }
-    } catch {}
+    const response = await fetch('/api/tutor/live-sessions', {
+      method: 'POST',
+      headers: tutorHeaders(),
+      body: JSON.stringify({
+        id: tempId,
+        course_id: sessData.courseId,
+        session_date: sessData.sessionDate,
+        start_time_eat: sessData.startTimeEat,
+        end_time_eat: sessData.endTimeEat,
+        topic: sessData.topic,
+        jitsi_room_url: sessData.jitsiRoomUrl,
+        status: sessData.status,
+      }),
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new Error(data?.error || 'Unable to publish the live session.');
+    }
+    if (!data?.session) {
+      throw new Error('The server did not return the saved live session.');
+    }
+    const saved = mapApiLiveSession(data.session as Record<string, unknown>, courses);
+    setLiveSessions((prev) => [
+      {
+        ...saved,
+        languageName: sessData.languageName,
+        audience: sessData.audience,
+        tutorName: sessData.tutorName,
+      },
+      ...prev.filter((session) => session.id !== saved.id),
+    ]);
   };
 
   const handleUpdateSessionStatus = async (
     sessionId: string,
     status: DailyLiveSession['status']
   ) => {
-    if (!currentUser || currentUser.role !== 'tutor' || !currentUser.isAdmin) return;
+    if (!currentUser || currentUser.role !== 'tutor' || !currentUser.isAdmin) {
+      throw new Error('Tutor administrator access is required.');
+    }
+    const response = await fetch('/api/tutor/live-sessions/status', {
+      method: 'POST',
+      headers: tutorHeaders(),
+      body: JSON.stringify({ session_id: sessionId, status }),
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new Error(data?.error || 'Unable to update live session status.');
+    }
+    if (!data?.session) {
+      throw new Error('The server did not return the updated live session.');
+    }
+    const saved = mapApiLiveSession(data.session as Record<string, unknown>, courses);
     setLiveSessions((prev) =>
-      prev.map((s) =>
-        s.id === sessionId
-          ? { ...s, status, updatedAt: new Date().toISOString().slice(0, 16).replace('T', ' ') }
-          : s
+      prev.map((session) =>
+        session.id === sessionId
+          ? {
+              ...saved,
+              languageName: session.languageName,
+              audience: session.audience,
+              tutorName: session.tutorName,
+            }
+          : session
       )
     );
-
-    try {
-      await fetch('/api/tutor/live-sessions/status', {
-        method: 'POST',
-        headers: tutorHeaders(),
-        body: JSON.stringify({ session_id: sessionId, status }),
-      });
-    } catch {}
   };
 
   const handleSendClassEmail = async (
