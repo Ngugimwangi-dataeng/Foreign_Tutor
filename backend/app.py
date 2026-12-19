@@ -206,12 +206,14 @@ def auth_user_payload(row: dict) -> dict:
     created_at = row["created_at"]
     if isinstance(created_at, (date, datetime)):
         created_at = created_at.isoformat()
+    role = str(row["role"])
+    is_admin = role == "tutor" and bool(row["is_admin"])
     return {
         "uid": row["uid"],
         "fullName": row["full_name"],
         "email": row["email"],
-        "role": row["role"],
-        "isAdmin": bool(row["is_admin"]),
+        "role": role,
+        "isAdmin": is_admin,
         "isSuspended": not bool(row["is_active"]),
         "hasTestAccess": bool(row.get("has_test_access", False)),
         "createdAt": str(created_at),

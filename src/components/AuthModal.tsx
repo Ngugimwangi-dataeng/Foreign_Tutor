@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { UserProfile } from '../types';
-import { X, Lock, User as UserIcon, UserPlus, LogIn } from 'lucide-react';
+import { X, Lock, UserPlus, LogIn } from 'lucide-react';
 
 interface AuthModalProps {
   registeredUsers: UserProfile[];
@@ -88,14 +88,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       );
     } finally {
       setSubmitting(false);
-    }
-  };
-
-  const handleDemoStudent = () => {
-    const found = registeredUsers.find((u) => u.role === 'student' && !u.isSuspended);
-    if (found) {
-      onStudentLoginSuccess(found);
-      onClose();
     }
   };
 
@@ -217,16 +209,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </button>
           </form>
 
-          <div className="pt-4 border-t border-[#E5E3DC] space-y-2">
-            <button
-              type="button"
-              onClick={handleDemoStudent}
-              className="w-full py-2 px-3 rounded-xl bg-[#F3F2EE] hover:bg-[#E8E6DF] text-xs font-medium text-[#18181B] flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <UserIcon className="w-3.5 h-3.5 text-[#0F6B4B]" />
-              <span>Try Demo Student Account (John Miller)</span>
-            </button>
-          </div>
         </div>
       </div>
     </div>

@@ -16,6 +16,7 @@ from backend.app import (
     SESSION_MAX_AGE_SECONDS,
     LughaHandler,
     _valid_shared_material_signature,
+    auth_user_payload,
     create_session_token,
     hash_password,
     session_claims_from_token,
@@ -26,6 +27,22 @@ from backend.app import (
 
 
 class SessionTokenTests(unittest.TestCase):
+    def test_student_payload_cannot_report_admin_privilege(self):
+        payload = auth_user_payload(
+            {
+                "uid": "student-test",
+                "full_name": "Test Student",
+                "email": "test.student@example.com",
+                "role": "student",
+                "is_admin": True,
+                "is_active": True,
+                "has_test_access": True,
+                "created_at": "2026-01-01",
+            }
+        )
+        self.assertEqual(payload["role"], "student")
+        self.assertFalse(payload["isAdmin"])
+
     def test_valid_session_token_returns_uid(self):
         with patch.dict(os.environ, {"AUTH_SESSION_SECRET": "k" * 32}):
             token = create_session_token("student-123")
